@@ -1,6 +1,6 @@
 # KE MCP 开发指南
 
-本文件适用于 `ke_mcp` 项目。服务用 TypeScript 编写，以 stdio 连接 MCP 宿主，并以当前 KE 用户的身份访问 KE REST API。工具调用流程见 [SKILL.md](SKILL.md)，宿主配置见 [README.md](README.md)。
+本文件适用于 `ke_mcp` 项目。服务用 TypeScript 编写，以 stdio 连接 MCP 宿主，并以当前 KE 用户的身份访问 KE REST API。工具调用流程见 [skills](skills) 下的技能，宿主配置见 [README.md](README.md)。
 
 ## 构建与测试
 
@@ -31,4 +31,4 @@
 - **发送与重放。** 请求键包含 KE 实例、认证主体、项目和 `requestId`。本地原子领取步骤发送权后才发起远程写入。刷新阶段的 `KE-010022210`、`KE-010022216` 和 `KE-010022217` 可证明 KE 在创建作业前已拒绝请求，即使 HTTP 为 500 也保存失败及 `upstreamCode`。网络超时或含义未明的 5xx 进入只读复核。
 - **作业证据与就绪状态。** 有完整回执时逐个按已知 ID 核对，证据不足时再按项目翻页，已核实全部 ID 和范围即可停止。回执丢失时检查整个相关作业历史以排除多义匹配。将部分已核实 ID 原子合并到登记库，未覆盖完整目标时保留 `SUBMISSION_UNKNOWN`。`jobs[].targetSegments` 保留历史作业的目标，`readiness` 使用当前同一范围的段和索引状态。
 
-变更公开参数、返回字段或错误语义时，同步相应 Zod schema、调用示例和受影响的 stdio 测试。核对 KE 后端路由、字段来源和设计边界时，查阅[设计文档](docs/ke-mcp-design.md)。
+变更公开参数、返回字段或错误语义时，同步相应 Zod schema、调用示例、`skills/` 下的技能说明，以及受影响的 stdio 测试。核对 KE 后端路由、字段来源和设计边界时，查阅[设计文档](docs/ke-mcp-design.md)。

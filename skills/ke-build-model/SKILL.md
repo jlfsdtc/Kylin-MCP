@@ -1,0 +1,85 @@
+---
+name: ke-build-model
+description: 在 Kyligence Enterprise（KE）中从数仓表快速创建模型并提交首次构建，或刷新已有模型的分段，并跟踪作业进度。用户要求“用这张表建个模型”“刷新这个模型或这几个分段”“构建好了吗”，或写请求超时、返回 SUBMISSION_UNKNOWN 需要复核时使用。依赖 KE MCP 的 quick_create_model、quick_refresh_model。
+---
+
+# 创建和刷新 KE 模型
+
+这两个工具会写入 KE 并启动耗时数分钟以上的构建作业。只在用户明确要求时发起，提交前确认项目、表或模型 Alias 以及分段范围。宿主中没有这些工具时，请用户按 https://github.com/jlfsdtc/Kylin-MCP 的 README 连接 KE MCP 服务。
+
+## requestId 规则
+
+每个写调用都带 `requestId`。服务把它和参数摘要登记在本地，重复发送同一请求不会产生重复作业。
+
+1. 每个新的业务操作用工具生成一个新的随机 UUID，例如 `uuidgen` 或 `python3 -c "import uuid; print(uuid.uuid4())"`，不要手写，也不要复用文档示例中的值。与旧请求撞号且参数相同时，服务会把它当作复核，不提交新作业。把 `requestId` 连同原参数告诉用户，之后查进度要用。
+2. 相同 `requestId` 加相同参数是只读复核，用于查看进度和处理超时。
+3. 任何参数变化都是新操作，需要新的 UUID，否则返回 `REQUEST_CONFLICT`。省略 `segmentIds` 或 `dimensionColumns` 与显式列出也算不同参数。
+4. 应答为 `SUBMISSION_UNKNOWN` 或请求超时时，只用原 `requestId` 和原参数复核，不要换新 ID 重试，否则可能重复提交。
+5. 复核须在同一 KE 实例、同一用户身份、同一登记目录（`KE_OPERATION_DIR`，默认 `~/.ke-mcp`）下进行。
+
+## 从表建模：quick_create_model
+
+前提：项目为半自动模式，当前用户有项目管理权限，表来自非流式来源，目标 Alias 尚未使用。
+
+| 参数 | 说明 |
+| --- | --- |
+| `project`、`modelAlias` | 目标项目和新模型的 Alias。 |
+| `tableRef` | `{"sourceId": …, "database": …, "table": …}`，三个键都必填。从 `list_dw_tables` 的行原样复制，默认源的 `sourceId` 写 `null`。库名和表名分开写，不含 `.`。 |
+| `dimensionColumns` | 省略时把全部可见的标量列建为维度，传 `[]` 只建行数度量，传列名数组则只用这些列。列名忽略大小写。 |
+| `requestId` | 见上文。 |
+
+```json
+{
+  "project": "sales",
+  "modelAlias": "SALES_ORDERS",
+  "tableRef": { "sourceId": null, "database": "DW", "table": "ORDERS" },
+  "dimensionColumns": ["REGION", "ORDER_DATE"],
+  "requestId": "<新生成的 UUID>"
+}
+```
+
+工具按需加载表，建立无分区、无关联的单表批模型，包含所选维度和一个行数度量（`COUNT(1)`），然后提交全量构建。求和等其他度量、关联和分区需要在 KE 中补充，用户有这类期望时提前说明。
+
+## 刷新分段：quick_refresh_model
+
+前提：当前用户有项目运维权限，模型是普通批模型，选中的分段没有正在进行的构建、刷新或合并。
+
+| 参数 | 说明 |
+| --- | --- |
+| `project`、`modelAlias` | 目标模型。 |
+| `segmentIds` | 取自 `get_model_details` 的 `segments[].id`，不能重复。省略时刷新首次调用时已有的全部分段，之后的复核沿用这一范围。 |
+| `requestId` | 见上文。 |
+
+刷新只重建已有分段，不能新增分段或扩展时间范围，这类需求需要在 KE 中完成。请求绑定首次调用时解析出的模型 UUID。流式模型、融合模型和多级分区模型返回 `UNSUPPORTED_SEMANTIC`。
+
+## 读取结果和跟踪进度
+
+| 字段 | 含义 |
+| --- | --- |
+| `phase` | 本次请求的作业进展：`SUBMITTED` 进行中，`SUCCEEDED` 全部成功，`PARTIAL_FAILURE` 部分失败，`FAILED` 全部失败。 |
+| `readiness` | 模型当前能否查询目标范围：`READY` 可查询，`PENDING` 等待作业，`OFFLINE` 作业已结束但模型处于离线，`UNKNOWN` 无法确认。 |
+| `jobIds`、`modelId` | 本次请求的 KE 作业 ID 和模型 UUID。 |
+| `tableIdentity` | 仅建模返回，KE 中的表标识。 |
+| `targetSegmentIds`、`jobs[]` | 仅刷新返回。前者是被刷新的原段，`jobs[].targetSegments` 是作业生成的新段。 |
+
+- 汇报时分开说明 `phase` 和 `readiness`，并给出 `requestId` 与 `jobIds`。两者可以不同步：同一范围后来又被刷新时，旧请求的 `phase` 不变，`readiness` 反映当前分段。
+- 查进度时用原参数重新调用，间隔至少一分钟，不要密集轮询。用户不需要等待时，交付 `requestId` 后结束即可。
+- 首次构建完成前模型为 `OFFLINE`，`list_models` 默认不显示，传 `status: "OFFLINE"` 可见。作业完成后 KE 自动上线模型，`readiness=READY` 后即可查询指标。
+
+## 错误处理
+
+| 应答 | 含义与处理 |
+| --- | --- |
+| `SUBMISSION_UNKNOWN` | 已发送的步骤（`step` 为 `load`、`save` 或 `segments`）结果尚无完整证据，`jobIds` 可能为空或只含部分作业。用原请求复核。复核后仍未确定时，向用户报告 `requestId`、`step`、已知的 `jobIds` 和待确认的步骤。 |
+| `REQUEST_CONFLICT` | 该 `requestId` 已登记了不同的操作或参数。核对原参数：查原操作进度就用原参数复核，确实是新操作就换新 UUID。 |
+| `MODEL_CONFLICT`，建模时 Alias 已被使用或表来源不符 | Alias 已被使用时请用户另选一个。表来源不符时核对 `tableRef.sourceId` 是否对应项目中已加载的同名表。修正后用新 UUID 发起。 |
+| `MODEL_CONFLICT`，带 `actualJobType="INDEX_REFRESH"` | 首次构建与并发建段冲突，KE 实际提交了刷新作业。按返回的 `jobIds` 跟踪，不要重新建模。 |
+| `MODEL_CONFLICT`，刷新时 Alias 已改指其他模型 | 停止，让用户核对目标模型。原请求始终绑定原模型。 |
+| `MODEL_CONFLICT`，选中的分段正在构建、刷新或合并 | 等相关作业结束后再试。 |
+| `UPSTREAM_ERROR`，`upstreamCode` 为 `KE-010022210`、`KE-010022216` 或 `KE-010022217` | KE 在创建作业前拒绝了刷新，其中 `KE-010022210` 表示目标段已不存在。失败已登记，原请求复核会返回同一失败。重读模型详情后用新 UUID 发起。 |
+| 其他 `UPSTREAM_ERROR` 或超时 | 结果不明，用原请求复核。 |
+| `NO_REFRESHABLE_SEGMENTS` | 模型还没有分段，无可刷新内容。 |
+| `INVALID_ARGUMENT` | 分段 ID 不属于该模型或已被替换、ID 重复，或维度列不可见、不是标量列。重读详情后修正，参数变了要用新 UUID。 |
+| `UNSUPPORTED_SEMANTIC` | 项目不是半自动模式、表来自流式来源，或模型类型不支持刷新。直接说明限制，不要重试。 |
+| `PERMISSION_DENIED` | 建模需要项目管理权限，刷新需要运维权限，两者都要能读取项目作业。 |
+| `OPERATION_STORE_UNAVAILABLE` | 本地登记库不可用。请用户检查登记目录的权限和 Node.js 版本（需 22.13 以上），修复后用原请求重试。 |

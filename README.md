@@ -2,7 +2,7 @@
 
 KE MCP 是一个通过 stdio 运行的 TypeScript 服务。MCP 宿主以当前 KE 用户的身份列出项目、已加载的表和模型，读取模型的分段、度量和维度，执行结构化指标查询，也可从数仓表建立并刷新模型。10 个工具均已接入 KE。
 
-- 用代理查询指标、创建模型或刷新分段时，工具选择、参数和请求重放说明见 [SKILL.md](SKILL.md)。
+- 用代理查询指标、创建模型或刷新分段时，工具选择、参数和请求重放说明见 [skills](skills) 下的三个技能，安装方式见[安装技能](#安装技能)。
 - 开发和维护服务时，源码入口、需要保留的接口行为及测试命令见 [AGENTS.md](AGENTS.md)。
 
 ## 快速开始
@@ -41,6 +41,16 @@ npm run build
 每次工具调用向 stderr 写一行 JSON 日志，例如 `{"tool":"execute_query","ms":182,"status":"OK","queryId":"…"}`。`status` 为 `OK` 或错误码，写工具另带 `requestId` 和已知的 `jobIds`。日志不含凭据、入参值、SQL 和结果行。
 
 错误以 `isError: true` 返回，`content[0].text` 是含 `code` 和 `message` 的 JSON。参数未通过工具 schema 校验时，`code` 为 `INVALID_ARGUMENT`。
+
+## 安装技能
+
+[skills](skills) 下的三个技能教代理如何使用这些工具：`ke-explore` 浏览项目、表、模型和分段，`ke-query-metrics` 按度量和维度查询指标，`ke-build-model` 建模、刷新分段并跟踪作业。在已连接 KE MCP 的项目中运行以下命令，按提示选择技能和代理。该命令行工具需要 Node.js 22.20 或更高版本。
+
+```sh
+npx skills add jlfsdtc/Kylin-MCP
+```
+
+加 `-g` 可安装到用户目录，供所有项目使用。也可以把 `skills/` 下的目录直接复制到代理的技能目录，例如 Claude Code 的 `~/.claude/skills/`。
 
 ## 可用工具
 
