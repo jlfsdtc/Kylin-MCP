@@ -72,7 +72,7 @@ export function checkIdentity(first: string, current: string) {
 
 export const roleTable = z.object({ table: nonblank, alias: nonblank, flattenable: z.string().nullish() });
 const nonEqui = z.object({ foreign_key: nonblank, primary_key: nonblank, op: nonblank });
-const joinTable = roleTable.extend({ join: z.object({
+export const joinTable = roleTable.extend({ join: z.object({
   type: nonblank, foreign_key: names, primary_key: names, simplified_non_equi_join_conditions: z.array(nonEqui).nullish(),
   non_equi_join_condition: z.object({ expr: z.string().nullish() }).nullish(),
 }) });

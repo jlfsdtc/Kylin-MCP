@@ -43,10 +43,11 @@ description: 在 Kyligence Enterprise（KE）中查找项目、已加载的表�
 | `INVALID_ARGUMENT` | 参数未通过校验，或游标与当前工具、范围、页大小不符。修正参数或从首页重读。 |
 | `MODEL_CONFLICT` | 读取期间 Alias 改指了另一个模型。重新调用一次。 |
 | `UPSTREAM_ERROR` | KE 请求失败、超时或返回业务错误，可带 `upstreamCode`。项目名不存在时，`list_models` 和 `list_dw_tables` 以 `upstreamCode=KE-010001201` 报这类错误。只读调用可重试一次，仍失败则转述错误码。 |
-| `CONFIGURATION_ERROR` | 宿主没有正确配置 `KE_BASE_URL`、`KE_USERNAME` 或 `KE_PASSWORD`。请用户按 KE MCP 的 README 修正宿主配置。 |
+| `CONFIGURATION_ERROR` | 按 KE MCP 的 README 核对宿主配置。`KE_BASE_URL` 填部署实际的 HTTP 或 HTTPS 地址及路径，凭据分别由 `KE_USERNAME` 和 `KE_PASSWORD` 提供。 |
 | `INCOMPATIBLE_RESPONSE` | KE 应答不符合工具契约，通常是版本差异。直接报告，不要重试。 |
 
 ## 接下来
 
 - 要查指标数值时，用所得的 `project` 和 `modelAlias` 继续 `ke-query-metrics` 的流程。
 - 要从数仓表建模或刷新分段时，把 `list_dw_tables` 行中的 `sourceId`、`database`、`table` 或模型详情中的 `segments[].id` 交给 `ke-build-model` 的流程。
+- 用多张表建星型模型时，先用 `list_tables` 核对它们在项目中的完整表名，再按 `ke-build-model` 的 `create_model_from_sql` 流程提交关联 SQL。

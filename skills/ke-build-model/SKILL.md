@@ -1,11 +1,11 @@
 ---
 name: ke-build-model
-description: 在 Kyligence Enterprise（KE）中从数仓表快速创建模型并提交首次构建，或刷新已有模型的分段，并跟踪作业进度。用户要求“用这张表建个模型”“刷新这个模型或这几个分段”“构建好了吗”，或写请求超时、返回 SUBMISSION_UNKNOWN 需要复核时使用。依赖 KE MCP 的 quick_create_model、quick_refresh_model。
+description: 在 Kyligence Enterprise（KE）中从单表或 SQL 建模，按时间范围构建新分段，或刷新已有分段并跟踪作业。适用于“建星型模型”“构建 1992 年数据”“刷新这个模型”或复核写请求。使用 quick_create_model、create_model_from_sql、build_model_segment、quick_refresh_model。
 ---
 
 # 创建和刷新 KE 模型
 
-这两个工具会写入 KE 并启动耗时数分钟以上的构建作业。只在用户明确要求时发起，提交前确认项目、表或模型 Alias 以及分段范围。宿主中没有这些工具时，请用户按 https://github.com/jlfsdtc/Kylin-MCP 的 README 连接 KE MCP 服务。
+建模和刷新会写入 KE。提交前根据用户请求确定项目、输入表和目标模型 Alias。快速单表建模和分段刷新还会启动构建作业。宿主中没有这些工具时，请用户按 https://github.com/jlfsdtc/Kylin-MCP 的 README 连接 KE MCP 服务。
 
 ## requestId 规则
 
@@ -38,7 +38,41 @@ description: 在 Kyligence Enterprise（KE）中从数仓表快速创建模型�
 }
 ```
 
-工具按需加载表，建立无分区、无关联的单表批模型，包含所选维度和一个行数度量（`COUNT(1)`），然后提交全量构建。求和等其他度量、关联和分区需要在 KE 中补充，用户有这类期望时提前说明。
+工具按需加载表，建立无分区、无关联的单表批模型，包含所选维度和一个行数度量（`COUNT(1)`），然后提交全量构建。
+
+## 用 SQL 建模（create_model_from_sql）
+
+需要 JOIN、多种聚合或用户已给出建模 SQL 时，使用 `create_model_from_sql`。在半自动项目中以项目管理权限调用，目标 Alias 应尚未使用。用 `list_tables` 确认事实表和维表均已加载，SQL 中使用项目内实际的库名和表名。缺少的表须先加载到项目。
+
+```json
+{
+  "project": "ke_mcp_ssb_sample",
+  "modelAlias": "SSB_SUPPLIER_COUNTRIES",
+  "sqls": [
+    "SELECT s.S_REGION, COUNT(DISTINCT c.C_NATION) FROM SSB.LINEORDER lo JOIN SSB.SUPPLIER s ON lo.LO_SUPPKEY = s.S_SUPPKEY JOIN SSB.CUSTOMER c ON lo.LO_CUSTKEY = c.C_CUSTKEY GROUP BY s.S_REGION"
+  ],
+  "requestId": "<新生成的 UUID>"
+}
+```
+
+每个数组元素是一条查询。KE 必须返回一个覆盖全部输入 SQL 的新批模型。成功时返回 `requestId`、`modelAlias`、`modelId`、`factTable` 和当前 `status`。工具保存模型与索引定义，首次构建另行进行。用 `get_model_details` 查看关联，用字段详情工具查看维度和度量。保存结果为 `SUBMISSION_UNKNOWN` 时，以同一请求 ID、相同 SQL 文本和顺序复核。
+
+## 按时间范围构建（build_model_segment）
+
+用 `get_model_details` 查看时间分区及已有范围。普通批模型按 `[start, end)` 增加一个分段并构建全部索引。传十进制毫秒字符串，按 KE 服务器时区及分区精度换算。上海时间 1992 年的订单范围是 `694195200000` 至 `725817600000`。
+
+```json
+{
+  "project": "ke_mcp_ssb_sample",
+  "modelAlias": "SSB_LINEORDER_STAR",
+  "start": "694195200000",
+  "end": "725817600000",
+  "partition": { "column": "LINEORDER.LO_ORDERDATE", "format": "yyyy-MM-dd" },
+  "requestId": "<新生成的 UUID>"
+}
+```
+
+已有分区时可省略 `partition`。模型尚未分区且没有分段时，显式提供模型列和格式以初始化分区。提交后记录 `requestId`、`jobIds`；以相同参数重放，查看 `jobs[].targetSegments`、`phase`、`readiness` 和目标 `range`。已有范围重叠时，需重算旧数据可使用刷新工具。若错误携带 `actualRange`，按实际作业 ID 和边界核对 KE 的取整结果。
 
 ## 刷新分段：quick_refresh_model
 
@@ -50,16 +84,16 @@ description: 在 Kyligence Enterprise（KE）中从数仓表快速创建模型�
 | `segmentIds` | 取自 `get_model_details` 的 `segments[].id`，不能重复。省略时刷新首次调用时已有的全部分段，之后的复核沿用这一范围。 |
 | `requestId` | 见上文。 |
 
-刷新只重建已有分段，不能新增分段或扩展时间范围，这类需求需要在 KE 中完成。请求绑定首次调用时解析出的模型 UUID。流式模型、融合模型和多级分区模型返回 `UNSUPPORTED_SEMANTIC`。
+刷新重建已有分段；扩展时间范围使用 `build_model_segment`。请求绑定首次调用时解析出的模型 UUID。流式模型、融合模型和多级分区模型返回 `UNSUPPORTED_SEMANTIC`。
 
-## 读取结果和跟踪进度
+## 读取构建和刷新作业进度
 
 | 字段 | 含义 |
 | --- | --- |
 | `phase` | 本次请求的作业进展：`SUBMITTED` 进行中，`SUCCEEDED` 全部成功，`PARTIAL_FAILURE` 部分失败，`FAILED` 全部失败。 |
 | `readiness` | 模型当前能否查询目标范围：`READY` 可查询，`PENDING` 等待作业，`OFFLINE` 作业已结束但模型处于离线，`UNKNOWN` 无法确认。 |
 | `jobIds`、`modelId` | 本次请求的 KE 作业 ID 和模型 UUID。 |
-| `tableIdentity` | 仅建模返回，KE 中的表标识。 |
+| `tableIdentity` | `quick_create_model` 返回的 KE 表标识。 |
 | `targetSegmentIds`、`jobs[]` | 仅刷新返回。前者是被刷新的原段，`jobs[].targetSegments` 是作业生成的新段。 |
 
 - 汇报时分开说明 `phase` 和 `readiness`，并给出 `requestId` 与 `jobIds`。两者可以不同步：同一范围后来又被刷新时，旧请求的 `phase` 不变，`readiness` 反映当前分段。
@@ -70,7 +104,7 @@ description: 在 Kyligence Enterprise（KE）中从数仓表快速创建模型�
 
 | 应答 | 含义与处理 |
 | --- | --- |
-| `SUBMISSION_UNKNOWN` | 已发送的步骤（`step` 为 `load`、`save` 或 `segments`）结果尚无完整证据，`jobIds` 可能为空或只含部分作业。用原请求复核。复核后仍未确定时，向用户报告 `requestId`、`step`、已知的 `jobIds` 和待确认的步骤。 |
+| `SUBMISSION_UNKNOWN` | 已发送的步骤（`load`、`save`、`partition` 或 `segments`）结果尚无完整证据，`jobIds` 可能为空或只含部分作业。用原参数复核，并报告仍待确认的步骤。 |
 | `REQUEST_CONFLICT` | 该 `requestId` 已登记了不同的操作或参数。核对原参数：查原操作进度就用原参数复核，确实是新操作就换新 UUID。 |
 | `MODEL_CONFLICT`，建模时 Alias 已被使用或表来源不符 | Alias 已被使用时请用户另选一个。表来源不符时核对 `tableRef.sourceId` 是否对应项目中已加载的同名表。修正后用新 UUID 发起。 |
 | `MODEL_CONFLICT`，带 `actualJobType="INDEX_REFRESH"` | 首次构建与并发建段冲突，KE 实际提交了刷新作业。按返回的 `jobIds` 跟踪，不要重新建模。 |
@@ -81,5 +115,5 @@ description: 在 Kyligence Enterprise（KE）中从数仓表快速创建模型�
 | `NO_REFRESHABLE_SEGMENTS` | 模型还没有分段，无可刷新内容。 |
 | `INVALID_ARGUMENT` | 分段 ID 不属于该模型或已被替换、ID 重复，或维度列不可见、不是标量列。重读详情后修正，参数变了要用新 UUID。 |
 | `UNSUPPORTED_SEMANTIC` | 项目不是半自动模式、表来自流式来源，或模型类型不支持刷新。直接说明限制，不要重试。 |
-| `PERMISSION_DENIED` | 建模需要项目管理权限，刷新需要运维权限，两者都要能读取项目作业。 |
+| `PERMISSION_DENIED` | 建模需要项目管理权限，刷新需要运维权限。首次构建和刷新还需要读取项目作业的权限。 |
 | `OPERATION_STORE_UNAVAILABLE` | 本地登记库不可用。请用户检查登记目录的权限和 Node.js 版本（需 22.13 以上），修复后用原请求重试。 |

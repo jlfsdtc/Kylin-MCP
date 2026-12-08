@@ -2,8 +2,9 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { connection, keGet, keWrite } from "./ke-client.js";
 import { kePage, kePages } from "./catalog-pages.js";
-import { createInput, ensureCreated } from "./create-model.js";
-import { checkIdentity, findModel, readSegments, resolveModel } from "./model-reader.js";
+import { createInput, ensureCreated, sqlCreateInput } from "./create-model.js";
+import { buildPartition, buildRange, buildSegmentInput, checkBatchModel, checkBuildPartition, checkBuildRange, ensureBuildPartition, type SegmentBuild } from "./build-segment.js";
+import { checkIdentity, findModel, modelItem, readSegments, resolveModel } from "./model-reader.js";
 import { DefinitiveWriteError, digest, OperationStore, unknownSubmission } from "./operation-store.js";
 import { keModelId, model, nonblank, readResult, ToolError } from "./tools.js";
 
@@ -14,6 +15,8 @@ const refreshInput = z.strictObject({
 });
 type Create = z.output<typeof createInput>;
 type Refresh = z.output<typeof refreshInput>;
+type JobInput = Create | Refresh | SegmentBuild;
+type WriteInput = JobInput | z.output<typeof sqlCreateInput>;
 type Match = Awaited<ReturnType<typeof resolveModel>>;
 type Segments = Awaited<ReturnType<typeof readSegments>>["segments"];
 const phases = z.enum(["SUBMITTED", "SUCCEEDED", "PARTIAL_FAILURE", "FAILED"]);
@@ -33,6 +36,7 @@ const frozen = z.object({
   uuid: keModelId,
   alias: nonblank,
   tableIdentity: nonblank.optional(),
+  partition: buildPartition.optional(),
   targets: z.array(target).min(1),
 });
 type Plan = z.output<typeof frozen>;
@@ -55,7 +59,7 @@ const jobData = z.object({
   data_range_end: millis,
 });
 
-async function authorize(input: Create | Refresh, signal: AbortSignal) {
+async function authorize(input: WriteInput, signal: AbortSignal) {
   const { url } = connection();
   let since = Date.now();
   const me = z.object({ username: nonblank }).parse(
@@ -64,7 +68,7 @@ async function authorize(input: Create | Refresh, signal: AbortSignal) {
       if (Number.isFinite(serverTime)) since = serverTime;
     })
   );
-  const permission = "tableRef" in input ? "MANAGEMENT" : "OPERATION";
+  const permission = "tableRef" in input || "sqls" in input ? "MANAGEMENT" : "OPERATION";
   const data = await kePage(
     "/api/projects",
     { project: input.project, exact: "true", permission },
@@ -76,21 +80,10 @@ async function authorize(input: Create | Refresh, signal: AbortSignal) {
   const rows = z.array(z.object({ name: nonblank })).parse(data.value);
   if (rows.length !== 1 || rows[0].name.toUpperCase() !== input.project.toUpperCase())
     throw new ToolError("PERMISSION_DENIED", "当前用户没有该项目所需的操作权限。");
-  // 每次调用都重新检查作业权限，包括历史作业已清理的重放。
-  await kePage("/api/jobs", { project: rows[0].name, time_filter: "0" }, "v4", 0, 1, signal);
+  // 提交或重放作业时重新鉴权。仅保存 SQL 模型无需读取作业。
+  if (!("sqls" in input))
+    await kePage("/api/jobs", { project: rows[0].name, time_filter: "0" }, "v4", 0, 1, signal);
   return { instance: url.href.replace(/\/$/, ""), project: rows[0].name, principal: me.username, since };
-}
-
-function checkRefreshableModel(match: Match) {
-  const partition = z
-    .object({
-      fusion_id: z.string().nullish(),
-      multi_partition_desc: z.object({ columns: z.array(z.string()).nullish() }).nullish(),
-    })
-    .parse(match.raw);
-  if (match.model_type !== "BATCH" || partition.fusion_id || partition.multi_partition_desc?.columns?.length) {
-    throw new ToolError("UNSUPPORTED_SEMANTIC", "首版仅刷新普通批模型的既有分段。");
-  }
 }
 
 function selection(input: Refresh, match: Match, segments: Segments, since: number): Plan {
@@ -119,7 +112,7 @@ function selection(input: Refresh, match: Match, segments: Segments, since: numb
 const refreshPreflightCodes = new Set(["KE-010022210", "KE-010022216", "KE-010022217"]);
 
 function buildBecameRefresh(requestId: string, jobIds: string[]) {
-  return new DefinitiveWriteError("MODEL_CONFLICT", "首次构建与并发建段冲突，KE 已提交刷新作业。", undefined, {
+  return new DefinitiveWriteError("MODEL_CONFLICT", "构建与并发建段冲突，KE 已提交刷新作业。", undefined, {
     requestId,
     step: "segments",
     actualJobType: "INDEX_REFRESH",
@@ -128,7 +121,7 @@ function buildBecameRefresh(requestId: string, jobIds: string[]) {
 }
 
 async function prepare(
-  input: Create | Refresh,
+  input: JobInput,
   store: OperationStore,
   since: number,
   signal: AbortSignal,
@@ -146,18 +139,24 @@ async function prepare(
       tableIdentity,
       targets: [{ oldId: null, start: "0", end: "9223372036854775807" }],
     };
+  } else if ("start" in input) {
+    if (!first) throw new ToolError("NOT_FOUND_OR_FORBIDDEN", "模型不存在或当前用户不可见。");
+    const partition = await ensureBuildPartition(input, first, store, signal);
+    plan = { since, uuid: first.uuid, alias: first.alias, partition, targets: [{ oldId: null, start: input.start, end: input.end }] };
   } else {
     const match = await resolveModel(input, signal);
     if (!first) throw new ToolError("NOT_FOUND_OR_FORBIDDEN", "模型不存在或当前用户不可见。");
     checkIdentity(first.uuid, match.uuid);
-    checkRefreshableModel(match);
+    checkBatchModel(match);
     const { segments } = await readSegments(match, signal);
     plan = selection(input, match, segments, since);
   }
   const confirmed = await resolveModel(input, signal);
   checkIdentity(plan.uuid, confirmed.uuid);
-  const build = "tableRef" in input;
-  if (build) {
+  const build = "tableRef" in input || "start" in input;
+  if ("start" in input) {
+    await checkBuildRange(input, confirmed, plan.partition!, signal);
+  } else if ("tableRef" in input) {
     const latest = z
       .object({ has_segments: z.boolean().optional(), segments: z.array(z.unknown()).nullish() })
       .parse(confirmed.raw);
@@ -165,7 +164,8 @@ async function prepare(
       throw new ToolError("MODEL_CONFLICT", "首次构建前模型已存在分段。");
   }
   const body = build
-    ? { project: input.project, build_all_indexes: true, tag: input.requestId }
+    ? { project: input.project, build_all_indexes: true, tag: input.requestId,
+        ...("start" in input ? { start: input.start, end: input.end } : {}) }
     : {
         project: input.project,
         ids: plan.targets.map((t) => t.oldId),
@@ -184,6 +184,10 @@ async function prepare(
         signal
       );
     } catch (error) {
+      if ("start" in input && error instanceof ToolError && error.details?.upstreamCode === "KE-010022202")
+        throw new DefinitiveWriteError("MODEL_CONFLICT", "KE 在创建作业前发现分段范围重叠。", error.httpStatus, error.details);
+      if ("start" in input && error instanceof ToolError && ["KE-010043202", "KE-010043203", "KE-010043205", "KE-010043206"].includes(String(error.details?.upstreamCode)))
+        throw new DefinitiveWriteError("INVALID_ARGUMENT", "KE 拒绝了该时间分区的范围。", error.httpStatus, error.details);
       if (!build && error instanceof ToolError && refreshPreflightCodes.has(String(error.details?.upstreamCode))) {
         throw new DefinitiveWriteError(
           error.code,
@@ -213,7 +217,7 @@ async function prepare(
 }
 
 async function reconcile(
-  input: Create | Refresh,
+  input: JobInput,
   plan: Plan,
   principal: string,
   known: string[] | undefined,
@@ -224,7 +228,7 @@ async function reconcile(
   const oldIds = new Set(plan.targets.map((t) => t.oldId));
   const verifiedIds = new Set<string>();
   const knownIds = known && new Set(known);
-  const build = "tableRef" in input;
+  const build = "tableRef" in input || "start" in input;
   const params = { project: input.project, time_filter: "4" };
 
   function evidence() {
@@ -260,6 +264,12 @@ async function reconcile(
         const { id, job_status, target_segments, data_range_start, data_range_end } = j.data;
         if ((key && id !== key) || (knownIds && !knownIds.has(id))) continue;
         const range = data_range_start + ":" + data_range_end;
+        if ("start" in input && knownIds?.has(id) && !expected.has(range)) {
+          throw new DefinitiveWriteError("MODEL_CONFLICT", "KE 作业的实际分段范围与请求不符。", undefined, {
+            requestId: input.requestId, step: "segments", jobIds: [id], actualJobType: scope.job_name,
+            actualRange: { start: data_range_start, end: data_range_end },
+          });
+        }
         if (!expected.has(range) || oldIds.has(target_segments[0])) continue;
         if (unexpectedRefresh) throw buildBecameRefresh(input.requestId, [id]);
         const bucket = found.get(range) ?? [];
@@ -301,7 +311,7 @@ function phaseOf(jobs: z.output<typeof job>[]): z.output<typeof phases> {
 }
 
 function readiness(match: Match, plan: Plan, segments: Segments, phase: z.output<typeof phases>) {
-  if (plan.tableIdentity && phase === "SUBMITTED") return "PENDING";
+  if ((plan.tableIdentity || plan.partition) && phase === "SUBMITTED") return "PENDING";
   if (
     match.status === "ONLINE" &&
     plan.targets.every((t) =>
@@ -321,31 +331,40 @@ function readiness(match: Match, plan: Plan, segments: Segments, phase: z.output
   return match.status === "OFFLINE" ? "OFFLINE" : "UNKNOWN";
 }
 
-async function run(original: Create | Refresh, signal: AbortSignal) {
+async function run(original: WriteInput, signal: AbortSignal) {
   const auth = await authorize(original, signal);
   const input = { ...original, project: auth.project, requestId: original.requestId.toLowerCase() };
   const alias = input.modelAlias.toUpperCase();
-  const params =
-    "tableRef" in input
-      ? [
-          "create",
-          alias,
-          input.tableRef.sourceId,
-          input.tableRef.database.toUpperCase(),
-          input.tableRef.table.toUpperCase(),
-          input.dimensionColumns?.map((d) => d.toUpperCase()) ?? null,
-        ]
-      : ["refresh", alias, input.segmentIds?.slice().sort() ?? null];
-  if ("segmentIds" in input && input.segmentIds && new Set(input.segmentIds).size !== input.segmentIds.length)
-    throw new ToolError("INVALID_ARGUMENT", "分段 ID 重复。");
+  let params: unknown[];
+  if ("tableRef" in input) {
+    const { sourceId, database, table } = input.tableRef;
+    params = ["create", alias, sourceId, database.toUpperCase(), table.toUpperCase(),
+      input.dimensionColumns?.map(d => d.toUpperCase()) ?? null];
+  } else if ("sqls" in input) {
+    params = ["create-sql", alias, input.sqls];
+  } else if ("start" in input) {
+    params = ["build-segment", alias, input.start, input.end, input.partition?.column.toUpperCase() ?? null, input.partition?.format ?? null];
+  } else {
+    if (input.segmentIds && new Set(input.segmentIds).size !== input.segmentIds.length)
+      throw new ToolError("INVALID_ARGUMENT", "分段 ID 重复。");
+    params = ["refresh", alias, input.segmentIds?.slice().sort() ?? null];
+  }
   // 在检查本地摘要前先确认当前调用者对目标模型的可见性。
-  const first = "tableRef" in input ? await findModel(input, signal) : await resolveModel(input, signal);
+  const creating = "tableRef" in input || "sqls" in input;
+  const first = creating ? await findModel(input, signal) : await resolveModel(input, signal);
   const store = await OperationStore.open(
     digest([auth.instance, auth.principal, auth.project, input.requestId]),
     digest(params),
-    "tableRef" in input ? undefined : first?.uuid
+    creating ? undefined : first?.uuid
   );
   try {
+    if ("sqls" in input) {
+      const { match, tableIdentity } = await ensureCreated(input, store, signal);
+      return {
+        requestId: input.requestId, modelAlias: match.alias, modelId: match.uuid,
+        factTable: tableIdentity, status: match.status,
+      };
+    }
     let step = store.step("segments");
     const initial = !step;
     if (!step) {
@@ -366,6 +385,7 @@ async function run(original: Create | Refresh, signal: AbortSignal) {
     checkIdentity(plan.uuid, match.uuid);
     // 已登记的错误可能包含作业 ID，核对模型身份后才可重放。
     const verified = store.read("segments")!;
+    if (plan.partition) checkBuildPartition(match, plan.partition);
     let hints = verified.receipt ? idList.parse(JSON.parse(verified.receipt)) : [];
     let known = verified.state === "CONFIRMED" ? hints : undefined;
     const observedAt = Date.now();
@@ -423,6 +443,8 @@ async function run(original: Create | Refresh, signal: AbortSignal) {
       jobIds: current.jobIds,
       readiness: readiness(match, plan, segments, current.phase),
     };
+    if ("start" in input)
+      return { ...result, range: { start: input.start, end: input.end }, partition: plan.partition!, jobs: current.jobs };
     return "tableRef" in input
       ? { ...result, tableIdentity: plan.tableIdentity! }
       : { ...result, targetSegmentIds: plan.targets.map((t) => t.oldId!), jobs: current.jobs };
@@ -438,6 +460,28 @@ export function registerModelOperations(server: McpServer) {
       description: "加载表并通过 SQL 建模，按 Alias 核对模型后提交首次分段构建。相同 requestId 可复核作业。",
       inputSchema: createInput,
       outputSchema: z.object({ ...operation, tableIdentity: nonblank }),
+      annotations: { readOnlyHint: false },
+    },
+    (input, { signal }) => readResult(() => run(input, signal))
+  );
+  server.registerTool(
+    "create_model_from_sql",
+    {
+      description: "用一条或多条查询 SQL 为已加载表创建批模型，支持多表关联及聚合。保存一个覆盖全部 SQL 的新模型，不提交构建。原 requestId 可复核。",
+      inputSchema: sqlCreateInput,
+      outputSchema: z.object({
+        requestId: z.uuid(), modelAlias: nonblank, modelId: keModelId, factTable: nonblank, status: modelItem.shape.status,
+      }),
+      annotations: { readOnlyHint: false },
+    },
+    (input, { signal }) => readResult(() => run(input, signal))
+  );
+  server.registerTool(
+    "build_model_segment",
+    {
+      description: "为普通批模型构建一个时间分段的全部索引。start、end 是毫秒十进制字符串，左闭右开。空模型可用 partition 初始化时间分区，同一 requestId 可复核。",
+      inputSchema: buildSegmentInput,
+      outputSchema: z.object({ ...operation, range: buildRange, partition: buildPartition, jobs: z.array(job) }),
       annotations: { readOnlyHint: false },
     },
     (input, { signal }) => readResult(() => run(input, signal))

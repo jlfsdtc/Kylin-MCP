@@ -83,7 +83,7 @@ function serve(s, path, q, body, method) {
     return page(flags.includes("denied") ? [] : [{ name: "sales", permission: "MANAGEMENT" }]);
   if (path.endsWith("/project_config")) return { semi_automatic_mode: !flags.includes("expert") };
   if (path === "/api/models") {
-    const row = s.refresh || s.saved ? m(s.alias, s.identity, s.dimensions) : null;
+    const row = s.refresh || s.saved ? { ...m(s.alias, s.identity, s.dimensions), ...s.modelMetadata } : null;
     if (row && q.has("model_name") && s.rebindAt && ++s.aliasReads >= s.rebindAt) {
       row.uuid = other;
       for (const seg of s.segments) seg.model_uuid = other;
@@ -154,7 +154,7 @@ function serve(s, path, q, body, method) {
   }
   if (path.endsWith("/suggest_model")) {
     if (flags.includes("no-candidate")) return { new_models: [], reused_models: [{}] };
-    const row = m("CANDIDATE", s.identity, s.dimensions);
+    const row = { ...m("CANDIDATE", s.identity, s.dimensions), ...s.modelMetadata };
     return {
       new_models: [
         {
@@ -168,7 +168,7 @@ function serve(s, path, q, body, method) {
                     id: 1,
                     col_order: [
                       ...row.all_named_columns.filter((c) => c.status === "DIMENSION").map((c) => c.id),
-                      100000,
+                      ...row.all_measures.map(m => m.id),
                     ],
                   },
                 ],
@@ -177,8 +177,10 @@ function serve(s, path, q, body, method) {
           },
           rec_items: [{ sqls: body.sqls, index_id: -1 }],
           sentinel: "preserve",
+          ...s.candidateOverride,
         },
       ],
+      ...s.suggestionOverride,
     };
   }
   if (path.endsWith("/model_recommendation")) {
@@ -202,6 +204,14 @@ function serve(s, path, q, body, method) {
     }
     return page(s.jobs);
   }
+  if (path.endsWith("/partition") && method === "PUT") {
+    assert.equal(path, "/api/models/" + uuid + "/partition");
+    if (!flags.includes("partition-drop-before")) {
+      s.modelMetadata ??= {};
+      s.modelMetadata.partition_desc = { ...body.partition_desc, partition_type: "APPEND" };
+    }
+    return "";
+  }
   if (path.endsWith("/segments")) {
     if (method === "GET") {
       assert.equal(path, "/api/models/" + s.alias + "/segments");
@@ -210,6 +220,7 @@ function serve(s, path, q, body, method) {
       return page(rows);
     }
     assert.equal(path, "/api/models/" + (s.rebindAt && s.aliasReads >= s.rebindAt ? other : uuid) + "/segments");
+    if (flags.includes("reject-overlap")) return Response.json({ code: "999", error_code: "KE-010022202" }, { status: 500 });
     if (flags.includes("reject-missing") || flags.includes("unknown-500")) {
       return Response.json(
         {
@@ -222,7 +233,8 @@ function serve(s, path, q, body, method) {
     }
     if (flags.includes("drop-before")) return null;
     const refresh = method === "PUT",
-      old = refresh ? s.segments.filter((x) => body.ids.includes(x.id)) : [segment("", "0", end)];
+      old = refresh ? s.segments.filter((x) => body.ids.includes(x.id))
+        : [segment("", flags.includes("normalized-start") ? "0" : body.start ?? "0", body.end ?? end)];
     const jobs = old.map((seg, i) => ({
       id: "job-" + i,
       job_name: refresh || flags.includes("competing-build") ? "INDEX_REFRESH" : "INC_BUILD",
@@ -260,6 +272,14 @@ function serve(s, path, q, body, method) {
       results: [["0"]],
       columnMetas: [{ label: "m_100000", name: "m_100000", columnTypeName: "BIGINT" }],
     };
+    if (body.forcedToPushDown) {
+      assert.equal(body.forced_to_index, false);
+      const stmt = db.prepare(body.sql);
+      const columns = stmt.columns().map(c => ({ label: c.name, name: c.name, columnTypeName: "VARCHAR" }));
+      return { ...base, pushDown: true, engineType: "HIVE", realizations: [], columnMetas: columns,
+        results: stmt.all().map(row => columns.map(c => row[c.name] === null ? null : String(row[c.name]))),
+        ...s.sourceResponse };
+    }
     if (flags.includes("blacklist-null-id"))
       return { isException: true, queryId: null, is_refused: true, exceptionMessage: "PRIVATE_PAYLOAD" };
     if (flags.includes("no-index-no-id"))
@@ -324,6 +344,7 @@ globalThis.fetch = async (url, opts) => {
     );
     data = serve(s, path, url.searchParams, body, method);
     lost =
+      (path.endsWith("/partition") && s.flags.some(f => f === "partition-drop-before" || f === "partition-drop-after")) ||
       (path.endsWith("/segments") &&
         method !== "GET" &&
         (s.flags.includes("drop-before") || s.flags.includes("drop-after"))) ||

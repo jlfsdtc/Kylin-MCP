@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { catalogResponse } from "./catalog-ke.mjs";
 
 globalThis.fetch = async (url, options) => {
-  assert.equal(url.origin, "https://ke.invalid");
+  assert.equal(url.origin, new URL(process.env.KE_BASE_URL).origin);
   assert.equal(options.method ?? "GET", "GET");
   assert.equal(options.headers.Authorization, "Basic " + Buffer.from("analyst:test-only").toString("base64"));
   assert.equal(options.redirect, "error");

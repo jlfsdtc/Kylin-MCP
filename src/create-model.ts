@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { keGet, keWrite } from "./ke-client.js";
 import { sourceTypes } from "./loaded-tables.js";
-import { findModel, checkIdentity } from "./model-reader.js";
+import { findModel, checkIdentity, joinTable } from "./model-reader.js";
 import { kePages } from "./catalog-pages.js";
 import { identifier } from "./sql.js";
-import { OperationStore, unknownSubmission } from "./operation-store.js";
+import { digest, OperationStore, unknownSubmission } from "./operation-store.js";
 import { keModelId, model, nonblank, tableRef, ToolError } from "./tools.js";
 
 export const createInput = z.strictObject({
@@ -14,6 +14,8 @@ export const createInput = z.strictObject({
   requestId: z.uuid(),
 });
 type Input = z.output<typeof createInput>;
+export const sqlCreateInput = z.strictObject({ ...model, sqls: z.array(nonblank).min(1), requestId: z.uuid() });
+type Create = Input | z.output<typeof sqlCreateInput>;
 const upper = (s: string) => s.toUpperCase();
 const column = z.object({ name: nonblank, datatype: nonblank, cc_expr: z.string().nullish() });
 const loaded = z.object({
@@ -70,7 +72,7 @@ const rawModel = z.object({
   fact_table: nonblank,
   model_type: nonblank,
   join_tables: z.array(z.unknown()),
-  partition_desc: z.object({ partition_date_column: z.string().nullish() }).nullish(),
+  partition_desc: z.object({ partition_date_column: z.string().nullish(), partition_date_format: z.string().nullish() }).nullish(),
   multi_partition_desc: z.object({ columns: z.array(z.string()).nullish() }).nullish(),
   filter_condition: z.string().nullish(),
   all_named_columns: z.array(
@@ -85,6 +87,8 @@ const rawModel = z.object({
         .object({
           expression: nonblank,
           parameters: z.array(z.object({ type: nonblank, value: z.string() })).nullish(),
+          returntype: z.string().nullish(),
+          configuration: z.record(z.string(), z.string()).nullish(),
         })
         .nullish(),
     })
@@ -92,6 +96,7 @@ const rawModel = z.object({
 });
 const candidate = z.looseObject({
   uuid: keModelId,
+  project: nonblank.nullish(),
   index_plan: z.looseObject({
     uuid: keModelId,
     indexes: z.array(
@@ -109,7 +114,44 @@ const candidate = z.looseObject({
     })
   ),
 });
-const savedPlan = z.object({ uuid: keModelId, tableIdentity: nonblank, dimensions: z.array(nonblank) });
+const planIdentity = { uuid: keModelId, tableIdentity: nonblank };
+const savedPlan = z.union([
+  z.object({ ...planIdentity, dimensions: z.array(nonblank) }),
+  z.object({ ...planIdentity, shapeDigest: nonblank }),
+]);
+const sqlModel = rawModel.extend({
+  join_tables: z.array(joinTable),
+  computed_columns: z.array(z.object({
+    tableIdentity: nonblank, tableAlias: z.string().nullish(), columnName: nonblank, expression: nonblank, datatype: nonblank,
+  })).nullish(),
+});
+
+// 只比较建模语义。KE 的建议和回读应答还带有不同的展示字段和运行状态。
+function sqlModelShape(raw: unknown) {
+  const m = sqlModel.parse(raw);
+  if (m.model_type !== "BATCH") throw new ToolError("UNSUPPORTED_SEMANTIC", "SQL 建模仅支持批模型。");
+  const joins = m.join_tables.sort((a, b) => a.alias.localeCompare(b.alias)).map(({ table, alias, join }) => [
+    upper(alias), upper(table), upper(join.type), join.foreign_key.map(upper), join.primary_key.map(upper),
+    join.non_equi_join_condition?.expr || join.simplified_non_equi_join_conditions || [],
+  ]);
+  const dimensions = m.all_named_columns.filter(c => c.status === "DIMENSION").sort((a, b) => a.id - b.id)
+    .map(c => [c.id, upper(c.column)]);
+  const measures = m.all_measures.filter(x => !x.tomb && x.type !== "INTERNAL").sort((a, b) => a.id - b.id)
+    .map(({ id, function: fn }) => {
+      if (!fn) throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 建议或模型中的度量缺少聚合定义。");
+      return [id, fn.expression, fn.parameters ?? [], fn.returntype ?? null,
+        Object.entries(fn.configuration ?? {}).sort(([a], [b]) => a.localeCompare(b))];
+    });
+  const computed = (m.computed_columns ?? []).sort((a, b) =>
+    a.tableIdentity.localeCompare(b.tableIdentity) || a.columnName.localeCompare(b.columnName));
+  return {
+    tableIdentity: m.fact_table,
+    shapeDigest: digest([upper(m.fact_table), joins, dimensions, measures, computed, m.filter_condition || null,
+      m.partition_desc?.partition_date_column || null, m.partition_desc?.partition_date_format || null,
+      m.multi_partition_desc?.columns ?? []]),
+  };
+}
+
 function verifyShape(raw: unknown, table: string, dims: string[]) {
   const m = rawModel.parse(raw);
   const actual = m.all_named_columns
@@ -145,18 +187,21 @@ function verifyShape(raw: unknown, table: string, dims: string[]) {
   };
 }
 
-async function newPlan(input: Input, store: OperationStore, signal: AbortSignal) {
+async function checkProjectMode(project: string, signal: AbortSignal) {
   const config = z
     .object({ semi_automatic_mode: z.boolean() })
     .parse(
       await keGet(
-        "/api/projects/" + encodeURIComponent(input.project) + "/project_config",
+        "/api/projects/" + encodeURIComponent(project) + "/project_config",
         new URLSearchParams(),
         "v4",
         signal
       )
     );
   if (!config.semi_automatic_mode) throw new ToolError("UNSUPPORTED_SEMANTIC", "SQL 建模要求半自动项目。");
+}
+
+async function tablePlan(input: Input, store: OperationStore, signal: AbortSignal) {
   let table = await lookupTable(input, signal);
   const ref = input.tableRef;
   if (!table) {
@@ -209,19 +254,7 @@ async function newPlan(input: Input, store: OperationStore, signal: AbortSignal)
     "." +
     identifier(table.name) +
     (columns.length ? " GROUP BY " + columns.join(", ") : "");
-  const rec = z
-    .object({ new_models: z.array(z.unknown()) })
-    .parse(
-      await keWrite(
-        "POST",
-        "/api/models/suggest_model",
-        { project: input.project, sqls: [sql], reuse_existed_model: false },
-        "v4",
-        signal
-      )
-    );
-  if (rec.new_models.length !== 1) throw new ToolError("UNSUPPORTED_SEMANTIC", "KE 未返回唯一的新模型建议。");
-  const c = candidate.parse(rec.new_models[0]);
+  const c = await suggest(input.project, [sql], signal);
   const fields = verifyShape(c, table.identity, dims);
   const coversSql = c.index_plan.indexes.some((index) =>
     index.layouts.some(
@@ -230,19 +263,45 @@ async function newPlan(input: Input, store: OperationStore, signal: AbortSignal)
         (BigInt(layout.id) >= 20_000_000_000n || layout.col_order.includes(fields.count))
     )
   );
-  if (c.index_plan.uuid !== c.uuid || !coversSql || !c.rec_items.some((r) => !r.discarded && r.sqls.includes(sql)))
-    throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 建议未包含匹配 SQL 的索引计划。");
-  return {
-    uuid: c.uuid,
-    tableIdentity: table.identity,
-    dimensions: dims,
-    candidate: { ...c, alias: input.modelAlias, with_base_index: true },
-  };
+  if (!coversSql) throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 建议未包含匹配 SQL 的索引计划。");
+  return { candidate: c, uuid: c.uuid, tableIdentity: table.identity, dimensions: dims };
 }
 
-async function saveCandidate(input: Input, store: OperationStore, signal: AbortSignal) {
+async function suggest(project: string, sqls: string[], signal: AbortSignal) {
+  const rec = z
+    .object({ new_models: z.array(z.unknown()), reused_models: z.array(z.unknown()).optional() })
+    .parse(
+      await keWrite(
+        "POST",
+        "/api/models/suggest_model",
+        { project, sqls, reuse_existed_model: false },
+        "v4",
+        signal
+      )
+    );
+  if (rec.new_models.length !== 1 || rec.reused_models?.length)
+    throw new ToolError("UNSUPPORTED_SEMANTIC", "这些 SQL 未生成唯一的新模型建议。");
+  const c = candidate.parse(rec.new_models[0]);
+  if (c.project && upper(c.project) !== upper(project))
+    throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 建议中的项目与请求不符。");
+  if (c.index_plan.uuid !== c.uuid || !c.index_plan.indexes.some(index => index.layouts.length))
+    throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 建议缺少对应模型的索引布局。");
+  const covered = new Set(c.rec_items.filter(r => !r.discarded).flatMap(r => r.sqls));
+  if (sqls.some(sql => !covered.has(sql)))
+    throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 的新模型建议未覆盖全部建模 SQL。");
+  return c;
+}
+
+async function newPlan(input: Create, store: OperationStore, signal: AbortSignal) {
+  await checkProjectMode(input.project, signal);
+  if ("tableRef" in input) return tablePlan(input, store, signal);
+  const c = await suggest(input.project, input.sqls, signal);
+  return { candidate: c, uuid: c.uuid, ...sqlModelShape(c) };
+}
+
+async function saveCandidate(input: Create, store: OperationStore, signal: AbortSignal) {
   if (await findModel(input, signal)) throw new ToolError("MODEL_CONFLICT", "模型 Alias 已被使用。");
-  const plan = await newPlan(input, store, signal);
+  const { candidate, ...plan } = await newPlan(input, store, signal);
   if (store.read("save")) return;
   // 保存建议的接口也可更新现存 UUID，因此同时检查目标 Alias 和候选 UUID。
   if (await findModel(input, signal)) throw new ToolError("MODEL_CONFLICT", "模型 Alias 已被使用。");
@@ -260,7 +319,7 @@ async function saveCandidate(input: Input, store: OperationStore, signal: AbortS
       "/api/models/model_recommendation",
       {
         project: input.project,
-        new_models: [plan.candidate],
+        new_models: [{ ...candidate, alias: input.modelAlias, with_base_index: true }],
         reused_models: [],
         with_segment: false,
         with_model_online: false,
@@ -273,7 +332,7 @@ async function saveCandidate(input: Input, store: OperationStore, signal: AbortS
   });
 }
 
-export async function ensureCreated(input: Input, store: OperationStore, signal: AbortSignal) {
+export async function ensureCreated(input: Create, store: OperationStore, signal: AbortSignal) {
   if (!store.read("save")) {
     try {
       await saveCandidate(input, store, signal);
@@ -287,13 +346,16 @@ export async function ensureCreated(input: Input, store: OperationStore, signal:
   const plan = savedPlan.parse(JSON.parse(step.payload));
   const match = await findModel(input, signal);
   if (!match) {
-    if (!store.read("segments")) unknownSubmission(input.requestId, [], "save");
+    if ("sqls" in input ? step.state === "SENDING" : !store.read("segments"))
+      unknownSubmission(input.requestId, [], "save");
     throw new ToolError("NOT_FOUND_OR_FORBIDDEN", "模型不存在或当前用户不可见。");
   }
   if (step.state === "SENDING" && match.uuid !== plan.uuid) unknownSubmission(input.requestId, [], "save");
   checkIdentity(plan.uuid, match.uuid);
   try {
-    verifyShape(match.raw, plan.tableIdentity, plan.dimensions);
+    if ("dimensions" in plan) verifyShape(match.raw, plan.tableIdentity, plan.dimensions);
+    else if (sqlModelShape(match.raw).shapeDigest !== plan.shapeDigest)
+      throw new ToolError("MODEL_CONFLICT", "模型的事实表、关联、维度或度量与保存的 SQL 建议不符。");
   } catch (error) {
     if (step.state === "SENDING") unknownSubmission(input.requestId, [], "save");
     throw error;

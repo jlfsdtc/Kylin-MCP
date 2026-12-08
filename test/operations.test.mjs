@@ -14,6 +14,10 @@ const uuid = "a2251b68-caa8-4f99-9863-7a9c53926057";
 const ref = { sourceId: null, database: "DW", table: "ORDERS" };
 const query = { ...model, measureIds: [100000] };
 const last = "9223372036854775807";
+const buildTool = "build_model_segment";
+const year1992 = { start: "694195200000", end: "725817600000" };
+const orderPartition = { column: "ORDERS.ORDER_DATE", format: "yyyy-MM-dd" };
+const partitionMetadata = { partition_desc: { partition_date_column: orderPartition.column, partition_date_format: orderPartition.format } };
 const makeSegment = (id, start, end) => ({
   id,
   name: id,
@@ -252,6 +256,203 @@ test("SQL 建模加载命名源、保存完整建议，回读别名后提交首�
   assert.equal(f.calls("POST", "/api/models/" + uuid + "/segments").length, 1);
   assert.equal(f.calls("POST", "/api/models/model_recommendation").length, 1);
   assert.equal(statSync(join(f.store, "operations.sqlite")).mode & 0o777, 0o600);
+});
+
+const sqlModel = "create_model_from_sql";
+const sqls = [
+  "SELECT C.REGION, SUM(O.AMOUNT) FROM DW.ORDERS O JOIN DW.CUSTOMER C ON O.CUSTKEY=C.ID GROUP BY C.REGION",
+  "SELECT COUNT(*) FROM DW.ORDERS WHERE LABEL='PRIVATE_SQL_LITERAL'",
+];
+const sqlModelMetadata = {
+  status: "OFFLINE",
+  join_tables: [{ table: "DW.CUSTOMER", alias: "C", join: { type: "INNER", foreign_key: ["O.CUSTKEY"], primary_key: ["C.ID"] } }],
+  all_named_columns: [{ id: 7, column: "C.REGION", status: "DIMENSION" }],
+  all_measures: [
+    { id: 100000, function: { expression: "COUNT", parameters: [{ type: "constant", value: "1" }] } },
+    { id: 100001, function: { expression: "SUM", parameters: [{ type: "column", value: "O.AMOUNT" }] } },
+  ],
+};
+
+test("多表 SQL 建模完整保存同一候选，并发、丢回执和重启不重复保存或启动构建", async (t) => {
+  const f = setup(t, { loaded: true, flags: ["save-lost"], modelMetadata: sqlModelMetadata });
+  const input = { ...model, sqls, requestId: randomUUID() };
+  const a = await f.client(), b = await f.client();
+  const results = await Promise.all([a(sqlModel, input), b(sqlModel, input)]);
+  assert.ok(results.some(r => !r.isError));
+  for (const r of results.filter(r => r.isError)) error(r, "SUBMISSION_UNKNOWN");
+  const call = await f.client();
+  assert.deepEqual(data(await call(sqlModel, input)), {
+    requestId: input.requestId, modelId: uuid, modelAlias: "M", factTable: "DW.ORDERS", status: "OFFLINE",
+  });
+  assert.deepEqual(f.calls("POST", "/api/models/suggest_model")[0].body, { project: "sales", sqls, reuse_existed_model: false });
+  const [save] = f.calls("POST", "/api/models/model_recommendation");
+  assert.equal(f.calls("POST", "/api/models/model_recommendation").length, 1);
+  const [candidate] = save.body.new_models;
+  assert.equal(candidate.alias, model.modelAlias);
+  assert.ok(candidate.with_base_index);
+  assert.deepEqual(candidate.join_tables, sqlModelMetadata.join_tables);
+  assert.deepEqual(candidate.all_measures, sqlModelMetadata.all_measures);
+  assert.deepEqual(candidate.rec_items[0].sqls, sqls);
+  assert.deepEqual(save.body.reused_models, []);
+  assert.equal(save.body.with_segment, false);
+  assert.equal(save.body.with_model_online, false);
+  for (const path of ["/api/query", "/api/tables", "/api/models/" + uuid + "/segments"])
+    assert.equal(f.calls("POST", path).length, 0);
+  assert.equal(f.calls("GET", "/api/jobs").length, 0);
+  assert.ok(f.calls("GET", "/api/projects").every(c => new URLSearchParams(c.query).get("permission") === "MANAGEMENT"));
+  error(await call(sqlModel, { ...input, sqls: [sqls[0]] }), "REQUEST_CONFLICT");
+  error(await call("quick_create_model", { ...model, tableRef: ref, requestId: input.requestId }), "REQUEST_CONFLICT");
+  error(await call(sqlModel, { ...input, requestId: randomUUID() }), "MODEL_CONFLICT");
+  f.set(s => s.flags = ["rebound"]);
+  error(await call(sqlModel, input), "MODEL_CONFLICT");
+  f.set(s => s.flags = ["hidden"]);
+  error(await call(sqlModel, input), "NOT_FOUND_OR_FORBIDDEN");
+  f.set(s => s.flags = ["denied"]);
+  error(await call(sqlModel, input), "PERMISSION_DENIED");
+  f.set(s => { s.flags = []; s.saved = false; });
+  error(await call(sqlModel, input), "NOT_FOUND_OR_FORBIDDEN");
+  const ledger = new DatabaseSync(join(f.store, "operations.sqlite"), { readOnly: true });
+  try {
+    assert.doesNotMatch(JSON.stringify(ledger.prepare("SELECT * FROM steps").all()), /PRIVATE_SQL_LITERAL|SELECT COUNT/);
+  } finally {
+    ledger.close();
+  }
+  assert.doesNotMatch(await f.log(), /PRIVATE_SQL_LITERAL|SELECT COUNT/);
+});
+
+test("SQL 建模拒绝歧义、跨项目、缺少索引或只覆盖部分 SQL 的建议", async (t) => {
+  const f = setup(t), call = await f.client();
+  for (const [overrides, code] of [
+    [{ flags: ["expert"] }, "UNSUPPORTED_SEMANTIC"],
+    [{ suggestionOverride: { new_models: [] } }, "UNSUPPORTED_SEMANTIC"],
+    [{ suggestionOverride: { new_models: [{}, {}] } }, "UNSUPPORTED_SEMANTIC"],
+    [{ suggestionOverride: { reused_models: [{}] } }, "UNSUPPORTED_SEMANTIC"],
+    [{ candidateOverride: { rec_items: [{ sqls: [sqls[0]] }, { sqls: [sqls[1]], discarded: true }] } }, "INCOMPATIBLE_RESPONSE"],
+    [{ candidateOverride: { index_plan: { uuid, indexes: [] } } }, "INCOMPATIBLE_RESPONSE"],
+    [{ candidateOverride: { project: "another" } }, "INCOMPATIBLE_RESPONSE"],
+    [{ candidateOverride: { model_type: "STREAMING" } }, "UNSUPPORTED_SEMANTIC"],
+  ]) {
+    f.set(s => Object.assign(s, { flags: [], candidateOverride: {}, suggestionOverride: {} }, overrides));
+    error(await call(sqlModel, { ...model, sqls, requestId: randomUUID() }), code);
+  }
+  f.set(s => Object.assign(s, { refresh: true, alias: "EXISTING", candidateOverride: {}, suggestionOverride: {} }));
+  error(await call(sqlModel, { ...model, sqls, requestId: randomUUID() }), "MODEL_CONFLICT");
+  assert.equal(f.calls("POST", "/api/models/model_recommendation").length, 0);
+});
+
+test("SQL 建模的保存回执丢失时核对关联和索引，证据不足只读复核", async (t) => {
+  const f = setup(t, { flags: ["save-invisible"], modelMetadata: sqlModelMetadata });
+  const call = await f.client(), input = { ...model, sqls, requestId: randomUUID() };
+  assert.equal(error(await call(sqlModel, input), "SUBMISSION_UNKNOWN").step, "save");
+  f.set(s => { s.saved = true; s.modelMetadata.join_tables[0].join.type = "LEFT"; });
+  error(await call(sqlModel, input), "SUBMISSION_UNKNOWN");
+  f.set(s => {
+    s.modelMetadata = structuredClone(sqlModelMetadata);
+    s.modelMetadata.all_measures[1].function.parameters[0].value = "O.QUANTITY";
+  });
+  error(await call(sqlModel, input), "SUBMISSION_UNKNOWN");
+  f.set(s => { s.modelMetadata = { ...sqlModelMetadata, has_base_agg_index: false, has_base_table_index: false }; });
+  error(await call(sqlModel, input), "SUBMISSION_UNKNOWN");
+  f.set(s => { s.modelMetadata = sqlModelMetadata; });
+  assert.equal(data(await call(sqlModel, input)).modelId, uuid);
+  assert.equal(f.calls("POST", "/api/models/suggest_model").length, 1);
+  assert.equal(f.calls("POST", "/api/models/model_recommendation").length, 1);
+});
+
+test("年度分段初始化日期分区，透传精确范围，并发及双重丢回执后只构建一次", async (t) => {
+  const f = setup(t, { saved: true, flags: ["partition-drop-after", "drop-after"] });
+  const input = { ...model, ...year1992, partition: orderPartition, requestId: randomUUID() };
+  const a = await f.client(), b = await f.client();
+  const results = await Promise.all([a(buildTool, input), b(buildTool, input)]);
+  assert.ok(results.some(r => !r.isError));
+  for (const r of results.filter(r => r.isError)) error(r, "SUBMISSION_UNKNOWN");
+  const call = await f.client();
+  const out = data(await call(buildTool, input));
+  assert.deepEqual(out, {
+    requestId: input.requestId, modelId: uuid, modelAlias: "M", range: year1992, partition: orderPartition,
+    phase: "SUBMITTED", readiness: "PENDING", jobIds: ["job-0"],
+    jobs: [{ jobId: "job-0", status: "RUNNING", targetSegments: ["new-0"] }],
+  });
+  assert.deepEqual(f.calls("PUT", "/api/models/" + uuid + "/partition").map(c => c.body),
+    [{ project: "sales", ...partitionMetadata }]);
+  assert.deepEqual(f.calls("POST", "/api/models/" + uuid + "/segments").map(c => c.body),
+    [{ project: "sales", ...year1992, build_all_indexes: true, tag: input.requestId }]);
+  f.set(s => { s.jobs[0].job_status = "FINISHED"; });
+  assert.equal(data(await call(buildTool, input)).readiness, "READY");
+  f.set(s => { s.jobs = []; });
+  assert.equal(data(await call(buildTool, input)).phase, "SUCCEEDED");
+  error(await call(buildTool, { ...input, end: "757353600000" }), "REQUEST_CONFLICT");
+  error(await call(buildTool, { ...input, requestId: randomUUID() }), "MODEL_CONFLICT");
+  f.set(s => { s.flags = ["rebound"]; });
+  error(await call(buildTool, input), "MODEL_CONFLICT");
+  f.set(s => { s.flags = []; s.modelMetadata.partition_desc.partition_date_format = "yyyyMM"; });
+  error(await call(buildTool, input), "MODEL_CONFLICT");
+  assert.equal(f.calls("POST", "/api/models/" + uuid + "/segments").length, 1);
+});
+
+test("分段追加接受相邻的左闭右开范围，已有分区和其余分段保持原状", async (t) => {
+  const before = makeSegment("previous", "0", year1992.start);
+  const after = makeSegment("later", year1992.end, "757353600000");
+  const f = setup(t, { saved: true, modelMetadata: partitionMetadata, segments: [before, after] });
+  const call = await f.client(), requestId = randomUUID();
+  const result = data(await call(buildTool, { ...model, ...year1992, requestId }));
+  assert.deepEqual(result.range, year1992);
+  assert.equal(result.jobs[0].targetSegments.length, 1);
+  assert.equal(f.calls("PUT", "/api/models/" + uuid + "/partition").length, 0);
+  assert.equal(f.calls("PUT", "/api/models/" + uuid + "/segments").length, 0);
+  const details = data(await call("get_model_details", model));
+  assert.deepEqual(details.segments.map(s => s.id), ["previous", "later", "new-0"]);
+});
+
+test("分段构建拒绝覆盖分区、重叠范围、模型改绑和不支持的模型", async (t) => {
+  const splits = [makeSegment("partial", year1992.start, "700000000000")];
+  for (const [options, partition, code] of [
+    [{}, undefined, "INVALID_ARGUMENT"],
+    [{}, { ...orderPartition, column: "ORDERS.UNKNOWN" }, "INVALID_ARGUMENT"],
+    [{ segments: splits }, orderPartition, "MODEL_CONFLICT"],
+    [{ modelMetadata: partitionMetadata }, { ...orderPartition, format: "yyyyMM" }, "MODEL_CONFLICT"],
+    [{ modelMetadata: partitionMetadata, segments: splits }, undefined, "MODEL_CONFLICT"],
+    [{ rebindAt: 3, aliasReads: 0 }, orderPartition, "MODEL_CONFLICT"],
+    [{ flags: ["stream"] }, orderPartition, "UNSUPPORTED_SEMANTIC"],
+    [{ flags: ["fusion"] }, orderPartition, "UNSUPPORTED_SEMANTIC"],
+    [{ flags: ["subpartition"] }, orderPartition, "UNSUPPORTED_SEMANTIC"],
+  ]) {
+    const f = setup(t, { saved: true, ...options }), call = await f.client();
+    error(await call(buildTool, { ...model, ...year1992, partition, requestId: randomUUID() }), code);
+    assert.equal(f.calls("PUT", "/api/models/" + uuid + "/partition").length, 0);
+    assert.equal(f.calls("POST", "/api/models/" + uuid + "/segments").length, 0);
+  }
+});
+
+test("丢失分区回执后只读复核，确认设置成功才可提交带范围的构建", async (t) => {
+  const f = setup(t, { saved: true, flags: ["partition-drop-before"] });
+  const call = await f.client(), input = { ...model, ...year1992, partition: orderPartition, requestId: randomUUID() };
+  for (let i = 0; i < 2; i++) assert.equal(error(await call(buildTool, input), "SUBMISSION_UNKNOWN").step, "partition");
+  assert.equal(f.calls("POST", "/api/models/" + uuid + "/segments").length, 0);
+  f.set(s => { s.flags = []; s.modelMetadata = partitionMetadata; });
+  assert.equal(data(await call(buildTool, input)).phase, "SUBMITTED");
+  assert.equal(f.calls("PUT", "/api/models/" + uuid + "/partition").length, 1);
+});
+
+test("建段竞争的明确拒绝、服务端范围取整和未知提交分别持久复核", async (t) => {
+  for (const [flags, code] of [
+    [["reject-overlap"], "MODEL_CONFLICT"],
+    [["normalized-start"], "MODEL_CONFLICT"],
+    [["normalized-start", "drop-after"], "SUBMISSION_UNKNOWN"],
+    [["unknown-500"], "SUBMISSION_UNKNOWN"],
+  ]) {
+    const f = setup(t, { saved: true, flags, modelMetadata: partitionMetadata }), call = await f.client();
+    const input = { ...model, ...year1992, requestId: randomUUID() };
+    const e = error(await call(buildTool, input), code);
+    if (flags[0] === "reject-overlap") assert.equal(e.upstreamCode, "KE-010022202");
+    if (flags.length === 1 && flags[0] === "normalized-start") {
+      assert.deepEqual(e.actualRange, { start: "0", end: year1992.end });
+      assert.deepEqual(e.jobIds, ["job-0"]);
+    }
+    const replay = await f.client();
+    assert.deepEqual(error(await replay(buildTool, input), code), e);
+    assert.equal(f.calls("POST", "/api/models/" + uuid + "/segments").length, 1);
+  }
 });
 
 test("不满足建模前提或保存结果未知时停止，空维度用 COUNT(1) 建模", async (t) => {

@@ -6,6 +6,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const serverPath = fileURLToPath(new URL("../dist/server.js", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixtures/mock-ke.mjs", import.meta.url));
+const keBaseUrl = "https://ke.invalid/kylin/";
 const model = { project: "sales", modelAlias: "ORDERS" };
 const requestId = "650ed788-8850-49d5-9c5b-5a62f83deb39";
 const cases = {
@@ -16,16 +17,19 @@ const cases = {
   get_dimension_details: { ...model, dimensionId: 0 },
   list_dw_tables: { project: "sales", sourceId: null },
   execute_query: { ...model, measureIds: [100001], filters: [{ dimensionId: 0, op: "isNull" }] },
+  query_sql: { project: "sales", sql: "SELECT 1" },
   quick_create_model: { ...model, tableRef: { sourceId: null, database: "dw", table: "orders" }, requestId },
+  create_model_from_sql: { ...model, sqls: ["SELECT COUNT(*) FROM DW.ORDERS"], requestId },
+  build_model_segment: { ...model, start: "694195200000", end: "725817600000", requestId },
   quick_refresh_model: { ...model, requestId },
 };
 
-async function connect(t, withKe = false) {
+async function connect(t, baseUrl) {
   const client = new Client({ name: "ke-mcp-test", version: "1.0.0" });
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: withKe ? ["--import", fixture, serverPath] : [serverPath],
-    env: withKe ? { KE_BASE_URL: "https://ke.invalid/kylin/", KE_USERNAME: "analyst", KE_PASSWORD: "test-only" } : {},
+    args: baseUrl ? ["--import", fixture, serverPath] : [serverPath],
+    env: baseUrl ? { KE_BASE_URL: baseUrl, KE_USERNAME: "analyst", KE_PASSWORD: "test-only" } : {},
     stderr: "pipe",
   });
   let stderr = "";
@@ -48,14 +52,14 @@ function errorCode(result) {
   return JSON.parse(result.content[0].text).code;
 }
 
-test("stdio 握手、10 个工具、读写提示和必返的字段注释", async (t) => {
+test("stdio 握手、13 个工具、读写提示和必返的字段注释", async (t) => {
   const client = await connect(t);
   assert.equal(client.getServerVersion().name, "ke-mcp");
   assert.ok(client.getServerCapabilities().tools);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), ["list_projects", ...Object.keys(cases)].sort());
   for (const tool of tools) {
-    assert.equal(tool.annotations.readOnlyHint, !["quick_create_model", "quick_refresh_model"].includes(tool.name));
+    assert.equal(tool.annotations.readOnlyHint, !["quick_create_model", "create_model_from_sql", "build_model_segment", "quick_refresh_model"].includes(tool.name));
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal(tool.outputSchema.type, "object");
     if (tool.name === "get_measure_details" || tool.name === "get_dimension_details") {
@@ -81,7 +85,16 @@ test("调用前校验模型 Alias、写入请求 ID、过滤条件和分页边�
     ["execute_query", { ...model, measureIds: [] }],
     ["execute_query", { ...model, measureIds: [1], filters: [{ dimensionId: 0, op: "in", values: [] }] }],
     ["execute_query", { ...model, measureIds: [1], sql: "select 1" }],
+    ["query_sql", { project: "sales", sql: "SELECT 1", limit: 1001 }],
+    ["query_sql", { project: "sales", sql: " " }],
     ["quick_refresh_model", { ...model, requestId: "bad" }],
+    ["create_model_from_sql", { ...model, requestId, sqls: [] }],
+    ["create_model_from_sql", { ...model, requestId, sqls: ["   "] }],
+    ["build_model_segment", { ...model, requestId, start: "9", end: "9" }],
+    ["build_model_segment", { ...model, requestId, start: "10", end: "9" }],
+    ["build_model_segment", { ...model, requestId, start: "0", end: "9223372036854775808" }],
+    ["build_model_segment", { ...model, requestId, start: "-1", end: "1" }],
+    ["build_model_segment", { ...model, requestId, start: 694195200000, end: "725817600000" }],
     ["list_projects", { pageSize: 201 }],
   ];
   for (const [name, args] of invalid) {
@@ -91,15 +104,18 @@ test("调用前校验模型 Alias、写入请求 ID、过滤条件和分页边�
   }
   // 校验失败也各记一行日志，只含工具、耗时和状态，未通过校验的 requestId 和 SQL 入参不进日志。
   const logs = await client.logs();
-  assert.deepEqual(logs.map(({ ms, ...rest }) => rest), invalid.map(([tool]) => ({ tool, status: "INVALID_ARGUMENT" })));
+  assert.deepEqual(logs.map(({ ms, ...rest }) => rest), invalid.map(([tool, args]) => ({
+    tool, status: "INVALID_ARGUMENT", ...(args.requestId === requestId ? { requestId } : {}),
+  })));
   assert.ok(logs.every((line) => Number.isInteger(line.ms)));
 });
 
-test("通过 stdio 对接模拟 KE，核对项目投影、过滤、分页及游标范围", async (t) => {
-  const client = await connect(t, true);
+test("通过 HTTP 访问 KE 项目目录，核对项目投影、过滤、分页及游标范围", async (t) => {
+  const client = await connect(t, "http://ke.invalid/kylin/");
   const list = (args) => client.callTool({ name: "list_projects", arguments: args });
   const input = { name: "sales & ops", pageSize: 1 };
   const first = await list(input);
+  assert.ok(!first.isError, first.content[0]?.text);
   assert.deepEqual(JSON.parse(first.content[0].text), first.structuredContent);
   assert.deepEqual(first.structuredContent.items, [{ name: "sales", permission: "READ", description: null }]);
   const cursor = first.structuredContent.nextCursor;
@@ -114,7 +130,7 @@ test("通过 stdio 对接模拟 KE，核对项目投影、过滤、分页及游�
 });
 
 test("KE 的鉴权错误、业务失败和不兼容应答均返回受控错误", async (t) => {
-  const client = await connect(t, true);
+  const client = await connect(t, keBaseUrl);
   for (const [name, expected] of [
     ["denied", "PERMISSION_DENIED"], ["expired", "PERMISSION_DENIED"],
     ["ke-error", "UPSTREAM_ERROR"], ["bad-shape", "INCOMPATIBLE_RESPONSE"],
@@ -122,6 +138,19 @@ test("KE 的鉴权错误、业务失败和不兼容应答均返回受控错误",
     const result = await client.callTool({ name: "list_projects", arguments: { name } });
     assert.equal(errorCode(result), expected);
     assert.doesNotMatch(JSON.stringify(result), /private upstream detail|test-only/);
+  }
+});
+
+test("KE 地址拒绝其他协议、内嵌凭据、查询串和片段", async (t) => {
+  for (const baseUrl of [
+    "ftp://ke.invalid/kylin",
+    "http://user:pass@ke.invalid/kylin",
+    "http://ke.invalid/kylin?x=1",
+    "https://ke.invalid/kylin#x",
+  ]) {
+    const client = await connect(t, baseUrl);
+    const result = await client.callTool({ name: "list_projects", arguments: {} });
+    assert.equal(errorCode(result), "CONFIGURATION_ERROR", baseUrl);
   }
 });
 
@@ -135,7 +164,7 @@ async function catalogCall(client, name, args) {
 }
 
 test("已加载表合并多库和多页，覆盖项目自定义来源和同一页后的库", async t => {
-  const c = await connect(t, true);
+  const c = await connect(t, keBaseUrl);
   const input = { project: "sales", pageSize: 200 };
   const first = await catalogCall(c, "list_tables", input);
   assert.equal(first.items.length, 200);
@@ -149,7 +178,7 @@ test("已加载表合并多库和多页，覆盖项目自定义来源和同一�
 });
 
 test("可见模型可以接续权限过滤后的空页，默认 ONLINE 且游标绑定状态和项目", async t => {
-  const c = await connect(t, true);
+  const c = await connect(t, keBaseUrl);
   const args = { project: "sales", pageSize: 1 };
   for (const status of ["ONLINE", "OFFLINE", "WARNING", "BROKEN"]) {
     const input = status === "ONLINE" ? args : { ...args, status };
@@ -165,7 +194,7 @@ test("可见模型可以接续权限过滤后的空页，默认 ONLINE 且游标
 });
 
 test("度量按 Alias 解析，按 ID 与分页均保留注释，标记计算列、去重和投影冲突", async t => {
-  const c = await connect(t, true);
+  const c = await connect(t, keBaseUrl);
   const call = args => catalogCall(c, "get_measure_details", { ...lookup, ...args });
   const { items } = await call({});
   assert.deepEqual(items.map(m => [m.id, m.queryable]), [[1,true],[2,true],[3,false],[4,true],[5,false],[6,false]]);
@@ -182,7 +211,7 @@ test("度量按 Alias 解析，按 ID 与分页均保留注释，标记计算列
 });
 
 test("普通维度与派生维度保留不同角色及 ID，Alias 更换 UUID 后游标失效", async t => {
-  const c = await connect(t, true);
+  const c = await connect(t, keBaseUrl);
   const call = args => catalogCall(c, "get_dimension_details", { ...lookup, ...args });
   const { items } = await call({});
   assert.deepEqual(items.map(d => [d.id, d.tableAlias, d.derived, d.comment, d.queryable]), [
@@ -202,7 +231,7 @@ test("普通维度与派生维度保留不同角色及 ID，Alias 更换 UUID �
 });
 
 test("模型详情返回关联、精确分段范围和按项目与模型 UUID 筛选的作业", async t => {
-  const c = await connect(t, true);
+  const c = await connect(t, keBaseUrl);
   const base = await catalogCall(c, "get_model_details", lookup);
   assert.equal(base.jobsStatus, "NOT_REQUESTED");
   assert.equal("recentJobs" in base, false);
@@ -225,7 +254,7 @@ test("模型详情返回关联、精确分段范围和按项目与模型 UUID �
 });
 
 test("未授权、跨项目、Alias 冲突、会话失效时丢弃详情和隐藏标识", async t => {
-  const c = await connect(t, true);
+  const c = await connect(t, keBaseUrl);
   for (const [project, expected] of [
     ["hidden","NOT_FOUND_OR_FORBIDDEN"],["missing-acl","INCOMPATIBLE_RESPONSE"],["ambiguous","INCOMPATIBLE_RESPONSE"],
     ["wrong-project","INCOMPATIBLE_RESPONSE"],["denied-model","NOT_FOUND_OR_FORBIDDEN"],

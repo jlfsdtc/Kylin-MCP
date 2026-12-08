@@ -14,8 +14,8 @@ function accessDenied(status: number) {
 export function connection() {
   const { KE_BASE_URL: base, KE_USERNAME: user, KE_PASSWORD: password } = process.env;
   const url = base && URL.canParse(base) ? new URL(base) : undefined;
-  if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
-    throw new ToolError("CONFIGURATION_ERROR", "KE_BASE_URL 必须是 HTTPS 服务地址，可包含 context path。");
+  if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new ToolError("CONFIGURATION_ERROR", "KE_BASE_URL 必须是 HTTP 或 HTTPS 服务地址，可包含 context path。");
   }
   if (!user || user.includes(":") || !password) {
     throw new ToolError("CONFIGURATION_ERROR", "请检查宿主配置中的 KE_USERNAME 和 KE_PASSWORD。");

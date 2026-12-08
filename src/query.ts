@@ -6,6 +6,7 @@ import { keGet, keWrite, missingIndex } from "./ke-client.js";
 import { resolveModel } from "./model-reader.js";
 import { dimensionsOf, measuresOf } from "./model-fields.js";
 import { identifier, literal } from "./sql.js";
+import { boundedSelect } from "./source-sql.js";
 
 const scalar = z.union([z.string(), z.number(), z.boolean()]);
 const filter = z.discriminatedUnion("op", [
@@ -31,6 +32,10 @@ const outputSchema = z.object({
   engineType: z.enum(["NATIVE", "CONSTANTS"]),
   matchedModelId: keModelId.nullable(),
 });
+export const sourceQueryInput = z.strictObject({
+  project: nonblank, sql: nonblank.max(65536), limit: inputSchema.shape.limit,
+});
+const sourceQueryOutput = outputSchema.omit({ matchedModelId: true }).extend({ engineType: nonblank, pushDown: z.boolean() });
 
 type Query = z.output<typeof inputSchema>;
 const opSql = { eq: "=", ne: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=" };
@@ -120,27 +125,7 @@ const resultRows = z.object({
   resultRowCount: z.int().nonnegative().optional(),
 });
 
-async function execute(input: Query, signal: AbortSignal) {
-  for (const ids of [input.measureIds, input.dimensionIds ?? []]) {
-    if (new Set(ids).size !== ids.length) throw new ToolError("INVALID_ARGUMENT", "选择的字段 ID 重复。");
-  }
-  const model = await resolveModel(input, signal, false);
-  const flat = nonblank.parse(
-    await keGet(
-      "/api/models/" + model.uuid + "/sql",
-      new URLSearchParams({ project: model.project }),
-      "v4",
-      signal
-    )
-  );
-  const { sql, names } = buildSql(input, model, flat);
-  const raw = await keWrite(
-    "POST",
-    "/api/query",
-    { project: model.project, sql, forced_to_index: true, forcedToPushDown: false },
-    "public",
-    signal
-  );
+function completedQuery(raw: unknown) {
   const o = outcome.parse(raw);
   const diagnostics: Record<string, string> = {};
   if (o.queryId?.trim()) diagnostics.queryId = o.queryId;
@@ -165,6 +150,29 @@ async function execute(input: Query, signal: AbortSignal) {
     );
   }
   const queryId = nonblank.parse(o.queryId);
+  return { queryId, diagnostics, truncated: o.truncated };
+}
+
+function rowPage(data: z.output<typeof resultRows>, count: number, limit: number, upstreamTruncated: boolean | null | undefined, queryId: string) {
+  if (data.results.some(row => row.length !== count))
+    throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 返回的行宽与列数不符。", undefined, { queryId });
+  const rows = data.results.slice(0, limit);
+  const upstreamCut = upstreamTruncated === true || (data.resultRowCount ?? 0) > data.results.length;
+  return { rows, returnedRows: rows.length, truncated: data.results.length > limit ? true : upstreamCut ? null : false, durationMs: data.duration };
+}
+
+async function execute(input: Query, signal: AbortSignal) {
+  for (const ids of [input.measureIds, input.dimensionIds ?? []]) {
+    if (new Set(ids).size !== ids.length) throw new ToolError("INVALID_ARGUMENT", "选择的字段 ID 重复。");
+  }
+  const model = await resolveModel(input, signal, false);
+  const flat = nonblank.parse(
+    await keGet("/api/models/" + model.uuid + "/sql", new URLSearchParams({ project: model.project }), "v4", signal)
+  );
+  const { sql, names } = buildSql(input, model, flat);
+  const raw = await keWrite("POST", "/api/query",
+    { project: model.project, sql, forced_to_index: true, forcedToPushDown: false }, "public", signal);
+  const { queryId, diagnostics, truncated } = completedQuery(raw);
   const pushDown = z.object({ pushDown: z.boolean() }).safeParse(raw);
   if (!pushDown.success)
     throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 未提供查询来源。", undefined, diagnostics);
@@ -183,28 +191,49 @@ async function execute(input: Query, signal: AbortSignal) {
     throw new ToolError("MODEL_MISMATCH", "查询命中了其他模型。", undefined, diagnostics);
   const data = resultRows.parse(raw);
   const columns = data.columnMetas.map((c, i) => ({ name: names[i], dataType: c.columnTypeName }));
-  if (
-    columns.length !== input.measureIds.length + (input.dimensionIds?.length ?? 0) ||
-    data.results.some((r) => r.length !== columns.length)
-  ) {
+  if (columns.length !== input.measureIds.length + (input.dimensionIds?.length ?? 0)) {
     throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 返回的列数不符。", undefined, diagnostics);
   }
-  const rows = data.results.slice(0, input.limit);
-  const upstreamCut = o.truncated === true || (data.resultRowCount ?? 0) > data.results.length;
-  const truncated = data.results.length > input.limit ? true : upstreamCut ? null : false;
   return {
     queryId,
     columns,
-    rows,
-    returnedRows: rows.length,
-    truncated,
-    durationMs: data.duration,
+    ...rowPage(data, columns.length, input.limit, truncated, queryId),
     engineType: p.engineType,
     matchedModelId: p.engineType === "NATIVE" ? model.uuid : null,
   };
 }
 
+const sourceRows = resultRows.extend({
+  columnMetas: z.array(z.object({ label: z.string().nullish(), name: z.string().nullish(), columnTypeName: nonblank })).min(1),
+  pushDown: z.boolean(), engineType: nonblank,
+  realizations: z.array(z.unknown()).nullish(),
+});
+
+async function querySource(input: z.output<typeof sourceQueryInput>, signal: AbortSignal) {
+  const sql = boundedSelect(input.sql, input.limit);
+  const raw = await keWrite("POST", "/api/query",
+    { project: input.project, sql, forced_to_index: false, forcedToPushDown: true }, "public", signal);
+  const { queryId, diagnostics, truncated } = completedQuery(raw);
+  const result = sourceRows.safeParse(raw);
+  if (!result.success) throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 源表查询应答缺少有效字段。", undefined, diagnostics);
+  const data = result.data;
+  const constants = data.engineType === "CONSTANTS" && !data.realizations?.length;
+  if ((!data.pushDown && !constants) || data.engineType === "NATIVE" || data.realizations?.length)
+    throw new ToolError("INCOMPATIBLE_RESPONSE", "无法确认源表查询的执行来源。", undefined, diagnostics);
+  const columns = data.columnMetas.map(col => {
+    const name = col.label?.trim() ? col.label : col.name;
+    if (!name?.trim()) throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 返回的列缺少名称。", undefined, diagnostics);
+    return { name, dataType: col.columnTypeName };
+  });
+  return { queryId, columns, ...rowPage(data, columns.length, input.limit, truncated, queryId),
+    engineType: data.engineType, pushDown: data.pushDown };
+}
+
 export function registerQuery(server: McpServer) {
+  server.registerTool("query_sql", {
+    description: "通过 KE 查询源表明细或聚合，接受单条只读 SELECT（可含 CTE），支持 ORDER BY。默认返回 100 行，最多 1000 行。",
+    inputSchema: sourceQueryInput, outputSchema: sourceQueryOutput, annotations: { readOnlyHint: true },
+  }, (input, { signal }) => readResult(() => querySource(input, signal)));
   server.registerTool(
     "execute_query",
     {

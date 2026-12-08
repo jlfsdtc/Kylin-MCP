@@ -24,20 +24,20 @@ export class DefinitiveWriteError extends ToolError {}
 
 export class OperationStore {
   private readonly db: DatabaseSync;
-  static async open(key: string, hash: string, refreshUuid?: string) {
+  static async open(key: string, hash: string, modelUuid?: string) {
     const sqlite = await import("node:sqlite").catch(() => {
       throw new ToolError(
         "OPERATION_STORE_UNAVAILABLE",
         "写操作需要支持 node:sqlite 的 Node.js 运行时（22.13+ LTS）。"
       );
     });
-    return new OperationStore(key, hash, sqlite.DatabaseSync, refreshUuid);
+    return new OperationStore(key, hash, sqlite.DatabaseSync, modelUuid);
   }
   private constructor(
     private readonly key: string,
     hash: string,
     Database: typeof DatabaseSync,
-    refreshUuid?: string
+    modelUuid?: string
   ) {
     this.db = disk(() => {
       const dir = resolve(process.env.KE_OPERATION_DIR || join(homedir(), ".ke-mcp"));
@@ -67,21 +67,21 @@ export class OperationStore {
         if (db.prepare("SELECT digest FROM requests WHERE k=?").get(key)?.digest !== hash) {
           throw new ToolError("REQUEST_CONFLICT", "该 requestId 已登记了不同的操作或参数。");
         }
-        if (refreshUuid) {
+        if (modelUuid) {
           // 旧库的 segments 步骤已冻结 UUID；新请求在登记摘要的同一事务中固定首次解析结果。
           const pins = db
             .prepare("SELECT name,payload FROM steps WHERE k=? AND name IN ('refresh-model','segments')")
             .all(key);
           for (const pin of pins) {
             const payload = JSON.parse(String(pin.payload));
-            if ((pin.name === "segments" ? payload.uuid : payload) !== refreshUuid) {
-              throw new ToolError("MODEL_CONFLICT", "该刷新请求首次解析的模型 UUID 已改变。");
+            if ((pin.name === "segments" ? payload.uuid : payload) !== modelUuid) {
+              throw new ToolError("MODEL_CONFLICT", "该请求首次解析的模型 UUID 已改变。");
             }
           }
           if (!pins.length)
             db.prepare("INSERT INTO steps(k,name,state,payload) VALUES (?,'refresh-model','CONFIRMED',?)").run(
               key,
-              JSON.stringify(refreshUuid)
+              JSON.stringify(modelUuid)
             );
         }
         db.exec("COMMIT");

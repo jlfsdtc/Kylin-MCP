@@ -1,5 +1,5 @@
-// 联调专用预加载模块。服务只接受 HTTPS 的 KE_BASE_URL，目标 KE 仅开放 HTTP 时，
-// 把发往该基址的请求改走 HTTP，并向 stderr 记录每个 KE 请求的方法、路径和状态码。
+// 旧联调脚本用此模块将指定基址的请求转为 HTTP 并记录方法、路径和状态码。
+// 普通 HTTP 连接直接配置 KE_BASE_URL 即可。
 const realFetch = globalThis.fetch;
 const origin = new URL(process.env.KE_BASE_URL).origin;
 

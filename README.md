@@ -1,6 +1,6 @@
 # KE MCP
 
-KE MCP 是一个通过 stdio 运行的 TypeScript 服务。MCP 宿主以当前 KE 用户的身份列出项目、已加载的表和模型，读取模型的分段、度量和维度，执行结构化指标查询，也可从数仓表建立并刷新模型。10 个工具均已接入 KE。
+KE MCP 是一个通过 stdio 运行的 TypeScript 服务。MCP 宿主以当前 KE 用户的身份浏览目录、查询指标、从数仓表或多表 SQL 创建模型，并刷新已有分段。
 
 - 用代理查询指标、创建模型或刷新分段时，工具选择、参数和请求重放说明见 [skills](skills) 下的三个技能，安装方式见[安装技能](#安装技能)。
 - 开发和维护服务时，源码入口、需要保留的接口行为及测试命令见 [AGENTS.md](AGENTS.md)。
@@ -31,12 +31,12 @@ npm run build
 
 | 环境变量 | 用途 |
 | --- | --- |
-| `KE_BASE_URL` | KE 的 HTTPS 根地址，包含部署的 context path，例如 `/kylin` |
+| `KE_BASE_URL` | KE 的 HTTP 或 HTTPS 根地址，包含部署路径。仅提供 HTTP 的部署可直接填写 `http://ke.example:7070/kylin`。HTTP 会明文传输 Basic 认证凭据，请仅在受信网络使用 |
 | `KE_USERNAME`、`KE_PASSWORD` | KE Basic 认证凭据，调用已接入的工具时必填 |
 | `KE_EXTRA_SOURCE_TYPES` | 可选。部署全局注册、且未在项目中声明的额外数据源类型 ID，用逗号分隔。`list_tables` 会自动加入内置类型和项目指定的类型 |
 | `KE_OPERATION_DIR` | 可选。写请求登记目录，默认为当前用户的 `~/.ke-mcp`。目录仅当前用户可访问（0700），SQLite 文件为 0600。同一宿主的 MCP 进程共用此目录 |
 
-连接后可用 `tools/list` 检查是否发现 10 个工具。调用 `list_projects` 可进一步验证 KE 地址、凭据和当前用户的可见项目。
+连接后可用 `tools/list` 检查是否发现 11 个工具。调用 `list_projects` 可进一步验证 KE 地址、凭据和当前用户的可见项目。
 
 每次工具调用向 stderr 写一行 JSON 日志，例如 `{"tool":"execute_query","ms":182,"status":"OK","queryId":"…"}`。`status` 为 `OK` 或错误码，写工具另带 `requestId` 和已知的 `jobIds`。日志不含凭据、入参值、SQL 和结果行。
 
@@ -102,9 +102,15 @@ npx skills add jlfsdtc/Kylin-MCP
 | `execute_query` | `{"project":"sales","modelAlias":"SALES_ORDERS","measureIds":[100001],"dimensionIds":[7],"filters":[{"dimensionId":7,"op":"eq","value":"华东"}],"limit":100}` | 根据模型内的字段 ID 聚合，可从详情工具取得这些 ID。返回列、行、截断标志、查询 ID 和命中模型。列按维度在前、度量在后排列，`columns[].name` 为字段名称。默认 100 行，上限 1000 |
 | `list_dw_tables` | `{"project":"sales","sourceId":null,"database":"DW"}` | 第一阶段调用 `project_table_names`。省略或显式传 null 都查默认源，指定字符串查一个命名源。返回 `loaded`、`nameConflict` 及 `catalogApi`，冷缓存可能返回空页。跨源目录属于第二阶段设计 |
 | `quick_create_model` | `{"project":"sales","tableRef":{"sourceId":null,"database":"DW","table":"ORDERS"},"modelAlias":"SALES_ORDERS","dimensionColumns":["REGION"],"requestId":"f957ce87-876b-4bc1-b433-2f68d7013f00"}` | 需要半自动项目和项目写权限。按需加载表，通过 SQL 建议和保存接口创建单表批模型，再按 Alias 核对 UUID 并提交首次构建。省略维度时使用可见标量列，传空数组仅建立行数度量 |
+| `create_model_from_sql` | `{"project":"sales","modelAlias":"ORDER_REGION","sqls":["SELECT c.region, SUM(o.amount) FROM DW.ORDERS o JOIN DW.CUSTOMER c ON o.customer_id = c.id GROUP BY c.region"],"requestId":"643b032b-16f8-44bd-a3b2-c54f87c6483c"}` | 从项目已加载表创建 SQL 模型。返回 `requestId`、`modelAlias`、`modelId`、`factTable` 和回读的 `status`。只保存模型和索引定义，首次构建单独进行 |
+| `build_model_segment` | `{"project":"ke_mcp_ssb_sample","modelAlias":"SSB_LINEORDER_STAR","start":"694195200000","end":"725817600000","partition":{"column":"LINEORDER.LO_ORDERDATE","format":"yyyy-MM-dd"},"requestId":"09e030a9-c42d-4f07-a7d0-113fba1ff979"}` | 为一个新时间分段构建全部索引。示例是上海时间 1992 年。已有时间分区可省略 `partition`，无分段、无分区模型可用它初始化分区。返回范围、分区、作业 ID、作业阶段和就绪状态 |
 | `quick_refresh_model` | `{"project":"sales","modelAlias":"SALES_ORDERS","requestId":"cfafca6c-f5c0-403c-9e0e-1a40c82bc42d"}` | 需要项目操作权限。按 Alias 找到 UUID 后，刷新首次调用选定的既有段。可用 `segmentIds` 指定旧段，返回的 `jobs[].targetSegments` 为 KE 实际处理的新段 |
 
 查询条件之间取 AND，支持比较、`in`、`isNull` 和 `isNotNull`。日期用 ISO 日期字符串，大整数和精确小数用十进制字符串。服务在返回行前核对执行来源。KE 常量求值返回 `engineType="CONSTANTS"`、`matchedModelId=null`。成功查询带有非空 `queryId`。若 KE 在分配 ID 前拒绝查询，错误会省略该字段，保留可用的 `upstreamCode`。
+
+SQL 建模需要半自动项目、项目管理权限及未使用的模型 Alias。将每条查询单独放入 `sqls` 数组，可包含 JOIN、GROUP BY 和聚合。KE 返回一个覆盖全部 SQL 的新批模型建议后，MCP 保存该候选。新模型通常显示为 `OFFLINE`，可用 `get_model_details` 查看关联。保存超时后，使用原 `requestId`、SQL 文本和顺序复核。
+
+时间分段取左闭右开的 `[start, end)`，用十进制毫秒字符串传入。边界应按 KE 服务器时区对齐分区格式的精度。新范围可以与已有分段相邻，重叠时返回 `MODEL_CONFLICT`。设置分区需要项目写权限，构建需要运维和作业读取权限。以原请求重放可查询进度。
 
 ### 写请求的重放与作业状态
 
@@ -129,7 +135,7 @@ npx skills add jlfsdtc/Kylin-MCP
 | 文件 | 职责 |
 | --- | --- |
 | `src/server.ts`、`src/tools.ts` | 启动 stdio 服务，统一输入校验错误码并记录调用日志；定义公共字段和工具错误 |
-| `src/ke-client.ts` | KE HTTPS 请求、媒体类型、Basic 认证、超时、中止与响应信封校验 |
+| `src/ke-client.ts` | KE HTTP/HTTPS 请求、媒体类型、Basic 认证、超时、中止与响应信封校验 |
 | `src/catalog.ts`、`src/catalog-pages.ts` | 注册目录工具，读取 KE 分页并校验游标范围 |
 | `src/loaded-tables.ts` | 确定项目来源类型，合并各库已加载表并分页 |
 | `src/model-reader.ts`、`src/model-fields.ts` | 解析模型 Alias，读取模型详情、度量和维度 |
