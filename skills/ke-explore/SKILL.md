@@ -48,6 +48,8 @@ description: 在 Kyligence Enterprise（KE）中查找项目、已加载的表�
 
 ## 接下来
 
+- 要将数仓表加载到项目时，使用 `ke-build-model` 的 `load_tables`，传入相同的 `sourceId` 和数仓中的 `库名.表名` 列表。
 - 要查指标数值时，用所得的 `project` 和 `modelAlias` 继续 `ke-query-metrics` 的流程。
+- 要预览源表数据时，把 `project` 和完整表名交给 `ke-query-metrics` 的 `query_sql` 流程。
 - 要从数仓表建模或刷新分段时，把 `list_dw_tables` 行中的 `sourceId`、`database`、`table` 或模型详情中的 `segments[].id` 交给 `ke-build-model` 的流程。
 - 用多张表建星型模型时，先用 `list_tables` 核对它们在项目中的完整表名，再按 `ke-build-model` 的 `create_model_from_sql` 流程提交关联 SQL。

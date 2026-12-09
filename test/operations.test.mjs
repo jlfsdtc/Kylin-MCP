@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { boundedSelect } from "../dist/source-sql.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -222,6 +223,151 @@ test("常量结果保留原行，拒绝部分结果、下推、混合命中及�
   }
   f.set((s) => (s.flags = ["envelope-index"]));
   assert.equal(error(await call("execute_query", query), "NO_MATCHING_INDEX").queryId, "query-err");
+});
+
+test("源表 SQL 保留查询排序、别名和 NULL，在远端限制行数、保留较小 LIMIT 和 OFFSET", async (t) => {
+  const f = setup(t), call = await f.client();
+  const sql = "WITH orders AS (SELECT 3 AS k UNION ALL SELECT 1 AS k UNION ALL SELECT 2 AS k) " +
+    "SELECT k AS order_id, NULL AS optional FROM orders WHERE 'PRIVATE_SQL_LITERAL' = 'PRIVATE_SQL_LITERAL' ORDER BY k";
+  const read = (suffix, limit) => call("query_sql", { project: "sales", sql: sql + suffix, limit });
+  const page = data(await read("", 2));
+  assert.deepEqual(page, { queryId: "query-1", engineType: "HIVE", pushDown: true, durationMs: 10,
+    columns: [{ name: "order_id", dataType: "VARCHAR" }, { name: "optional", dataType: "VARCHAR" }],
+    rows: [["1", null], ["2", null]], returnedRows: 2, truncated: true });
+  assert.deepEqual(data(await read(" LIMIT 1 OFFSET 1;", 2)).rows, [["2", null]]);
+  assert.equal(data(await read(" LIMIT 1 OFFSET 1", 2)).truncated, false);
+  assert.deepEqual(data(await read(" LIMIT 1, 800", 1)).rows, [["2", null]]);
+  assert.equal(data(await read(" LIMIT 0", 100)).returnedRows, 0);
+  const sent = f.calls("POST", "/api/query").map(c => c.body);
+  assert.deepEqual(sent.map(b => b.sql.match(/LIMIT .+$/)[0]), ["LIMIT 3", "LIMIT 1 OFFSET 1", "LIMIT 1 OFFSET 1", "LIMIT 1, 2", "LIMIT 0"]);
+  assert.ok(sent.every(b => b.project === "sales" && b.forcedToPushDown && b.forced_to_index === false));
+  assert.equal(f.calls("GET", "/api/models").length, 0);
+  assert.doesNotMatch(await f.log(), /PRIVATE_SQL_LITERAL|SELECT/);
+});
+
+test("源表 SQL 在访问 KE 前拒绝写语句、多个语句、外部路径和未支持函数", async (t) => {
+  const f = setup(t), call = await f.client();
+  for (const sql of ["CREATE TABLE PRIVATE_test (x INT)", "SELECT 1; SELECT 2", "SELECT * INTO new_table FROM orders",
+    "SELECT private_udf(x) FROM orders", "WITH a AS (SELECT private_udf(x) FROM orders) SELECT * FROM a",
+    "SELECT * FROM parquet.`/private/tmp/file`", "SELECT * FROM", "SELECT 1 FOR UPDATE"]) {
+    error(await call("query_sql", { project: "sales", sql }), "INVALID_ARGUMENT");
+  }
+  assert.equal(f.calls("POST", "/api/query").length, 0);
+  const ok = data(await call("query_sql", { project: "sales", sql: "/* preview */ SELECT 'a;b''c' AS label;" }));
+  assert.deepEqual(ok.rows, [["a;b'c"]]);
+});
+
+test("集合查询的上限作用于整个结果，保留分支限制、顺序与精确数字", () => {
+  const plain = boundedSelect("SELECT 1 AS n UNION ALL SELECT 9223372036854775807 AS n ORDER BY n LIMIT 90", 2);
+  assert.match(plain, /9223372036854775807.*ORDER BY .*LIMIT 3$/);
+  const branches = "(SELECT x FROM a LIMIT 20) UNION ALL (SELECT x FROM b LIMIT 10)";
+  assert.match(boundedSelect(branches, 2), /LIMIT 20\) UNION ALL \(.*LIMIT 10\) LIMIT 3$/);
+  assert.match(boundedSelect(branches + " ORDER BY x LIMIT 100", 2), /LIMIT 10\) ORDER BY .*LIMIT 3$/);
+});
+
+test("源表 SQL 校验来源和结果形状，保持精度并保留失败关联 ID", async (t) => {
+  const f = setup(t), call = await f.client(), args = { project: "sales", sql: "SELECT 1 AS x" };
+  const run = (response) => { f.set(s => { s.sourceResponse = response; }); return call("query_sql", args); };
+  for (const [response, code] of [
+    [{ pushDown: false, engineType: "NATIVE", realizations: [{ modelId: uuid }], results: [["PRIVATE_ROW"]] }, "INCOMPATIBLE_RESPONSE"],
+    [{ pushDown: true, realizations: [{ modelId: uuid }] }, "INCOMPATIBLE_RESPONSE"],
+    [{ partial: true, exceptionMessage: "PRIVATE_QUERY" }, "UPSTREAM_ERROR"],
+    [{ results: [["wrong", "width"]] }, "INCOMPATIBLE_RESPONSE"],
+    [{ columnMetas: [{ name: null, columnTypeName: "BIGINT" }] }, "INCOMPATIBLE_RESPONSE"],
+  ]) assert.equal(error(await run(response), code).queryId, "query-1");
+  assert.equal(error(await run({ isException: true, queryId: null }), "UPSTREAM_ERROR").queryId, undefined);
+  const result = data(await run({ results: [[last]], columnMetas: [{ label: "", name: "TOTAL", columnTypeName: "BIGINT" }], truncated: true }));
+  assert.deepEqual(result.rows, [[last]]);
+  assert.deepEqual(result.columns, [{ name: "TOTAL", dataType: "BIGINT" }]);
+  assert.equal(result.truncated, null);
+  assert.equal(data(await run({ engineType: "CONSTANTS", pushDown: false })).engineType, "CONSTANTS");
+});
+
+test("独立批量加载仅提交缺少的表，默认源、并发和重启重放共用发送权", async (t) => {
+  const f = setup(t, { loaded: true, flags: ["expert", "load-lost"] });
+  const [first, second] = await Promise.all([f.client(), f.client()]);
+  const args = { project: "sales", tables: ["dw.orders", "DW.DATES", "OTHER.PART"], requestId: randomUUID() };
+  const results = await Promise.all([first("load_tables", args), second("load_tables", args)]);
+  assert.ok(results.some(r => !r.isError));
+  for (const r of results) {
+    if (r.isError) error(r, "SUBMISSION_UNKNOWN");
+    else assert.deepEqual(data(r), {
+      requestId: args.requestId, project: "sales", sourceId: null, loaded: ["DW.ORDERS", "DW.DATES", "OTHER.PART"],
+    });
+  }
+  const replay = await f.client();
+  const reversed = { ...args, sourceId: null, tables: [...args.tables].reverse() };
+  assert.deepEqual(data(await replay("load_tables", reversed)).loaded, ["OTHER.PART", "DW.DATES", "DW.ORDERS"]);
+  assert.deepEqual(data(await replay("load_tables", { ...args, requestId: randomUUID() })).loaded, ["DW.ORDERS", "DW.DATES", "OTHER.PART"]);
+  error(await replay("load_tables", { ...args, tables: ["DW.ORDERS"] }), "REQUEST_CONFLICT");
+  error(await replay("load_tables", { ...args, sourceId: "another" }), "REQUEST_CONFLICT");
+  assert.deepEqual(f.calls("POST", "/api/tables").map(c => c.body), [{
+    project: "sales", source_id: null, need_sampling: false, tables: ["DW.DATES", "OTHER.PART"],
+  }]);
+  assert.equal(f.calls("GET", "/api/jobs").length, 0);
+  assert.equal(f.calls("GET", "/api/models").length, 0);
+  assert.equal(f.calls("POST", "/api/models/suggest_model").length, 0);
+  assert.ok(f.calls("GET", "/api/projects").some(c => new URLSearchParams(c.query).get("permission") === "MANAGEMENT"));
+  f.set(s => { s.flags = ["denied"]; });
+  error(await replay("load_tables", args), "PERMISSION_DENIED");
+});
+
+test("命名源加载逐表报告成功、拒绝与未确认，原请求复核部分结果", async (t) => {
+  const f = setup(t, { rejectTables: ["DW.BAD"], omitTables: ["DW.LATE"] });
+  const call = await f.client();
+  const args = { project: "sales", sourceId: "jdbc", tables: ["dw.ok", "DW.BAD", "DW.LATE"], requestId: randomUUID() };
+  const pending = error(await call("load_tables", args), "SUBMISSION_UNKNOWN");
+  assert.deepEqual(pending.loaded, ["JDBC_DW.OK"]);
+  assert.deepEqual(pending.failed, ["JDBC_DW.BAD"]);
+  assert.deepEqual(pending.unknown, ["JDBC_DW.LATE"]);
+  const replay = await f.client();
+  assert.deepEqual(error(await replay("load_tables", args), "SUBMISSION_UNKNOWN"), pending);
+  f.set(s => { s.loadedTables["JDBC_DW.LATE"] = "jdbc"; });
+  const partial = error(await replay("load_tables", args), "UPSTREAM_ERROR");
+  assert.deepEqual(partial.loaded, ["JDBC_DW.OK", "JDBC_DW.LATE"]);
+  assert.deepEqual(partial.failed, ["JDBC_DW.BAD"]);
+  assert.deepEqual(partial.unknown, []);
+  assert.equal(f.calls("POST", "/api/tables").length, 1);
+  assert.equal(f.calls("POST", "/api/tables")[0].body.source_id, "jdbc");
+  f.set(s => { s.loadedTables["JDBC_DW.OK"] = null; });
+  error(await replay("load_tables", { ...args, requestId: randomUUID() }), "MODEL_CONFLICT");
+  assert.equal(f.calls("POST", "/api/tables").length, 1);
+});
+
+test("命名源回执中重名、矛盾和请求以外的标识不能证明目标结果", async (t) => {
+  const tables = ["DW.T", "JDBC_DW.T", "DW.U", "DW.BAD"];
+  const f = setup(t, { omitTables: tables, loadReceipt: {
+    loaded: ["JDBC_DW.U"], failed: ["JDBC_DW.T", "DW.U", "JDBC_DW.BAD", "PRIVATE_TABLE"],
+  } });
+  const call = await f.client();
+  const result = error(await call("load_tables", { project: "sales", sourceId: "jdbc", tables, requestId: randomUUID() }),
+    "SUBMISSION_UNKNOWN");
+  assert.deepEqual(result.loaded, []);
+  assert.deepEqual(result.failed, ["JDBC_DW.BAD"]);
+  assert.deepEqual(result.unknown, ["JDBC_DW.T", "JDBC_JDBC_DW.T", "JDBC_DW.U"]);
+});
+
+test("KE 明确拒绝超限批次时保留错误码，重放不再提交", async (t) => {
+  const f = setup(t, { flags: ["load-limit"] });
+  const args = { project: "sales", tables: ["DW.T"], requestId: randomUUID() };
+  const call = await f.client();
+  const denied = error(await call("load_tables", args), "UPSTREAM_ERROR");
+  assert.equal(denied.upstreamCode, "KE-010007011");
+  f.set(s => { s.flags = []; });
+  assert.deepEqual(error(await call("load_tables", args), "UPSTREAM_ERROR"), denied);
+  assert.equal(f.calls("POST", "/api/tables").length, 1);
+});
+
+test("加载回执丢失且表不可见时，重启只复核原请求", async (t) => {
+  const f = setup(t, { flags: ["load-lost"], omitTables: ["DW.LATE"] });
+  const args = { project: "sales", tables: ["DW.LATE"], requestId: randomUUID() };
+  const call = await f.client();
+  assert.deepEqual(error(await call("load_tables", args), "SUBMISSION_UNKNOWN").unknown, args.tables);
+  const replay = await f.client();
+  error(await replay("load_tables", args), "SUBMISSION_UNKNOWN");
+  f.set(s => { s.loadedTables["DW.LATE"] = null; });
+  assert.deepEqual(data(await replay("load_tables", args)).loaded, args.tables);
+  assert.equal(f.calls("POST", "/api/tables").length, 1);
 });
 
 test("SQL 建模加载命名源、保存完整建议，回读别名后提交首次构建；响应丢失也不重复写", async (t) => {

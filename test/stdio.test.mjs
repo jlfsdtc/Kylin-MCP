@@ -16,6 +16,7 @@ const cases = {
   get_measure_details: { ...model, measureId: 100001 },
   get_dimension_details: { ...model, dimensionId: 0 },
   list_dw_tables: { project: "sales", sourceId: null },
+  load_tables: { project: "sales", tables: ["DW.ORDERS"], requestId },
   execute_query: { ...model, measureIds: [100001], filters: [{ dimensionId: 0, op: "isNull" }] },
   query_sql: { project: "sales", sql: "SELECT 1" },
   quick_create_model: { ...model, tableRef: { sourceId: null, database: "dw", table: "orders" }, requestId },
@@ -52,14 +53,14 @@ function errorCode(result) {
   return JSON.parse(result.content[0].text).code;
 }
 
-test("stdio 握手、13 个工具、读写提示和必返的字段注释", async (t) => {
+test("stdio 握手、14 个工具、读写提示和必返的字段注释", async (t) => {
   const client = await connect(t);
   assert.equal(client.getServerVersion().name, "ke-mcp");
   assert.ok(client.getServerCapabilities().tools);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), ["list_projects", ...Object.keys(cases)].sort());
   for (const tool of tools) {
-    assert.equal(tool.annotations.readOnlyHint, !["quick_create_model", "create_model_from_sql", "build_model_segment", "quick_refresh_model"].includes(tool.name));
+    assert.equal(tool.annotations.readOnlyHint, !["load_tables", "quick_create_model", "create_model_from_sql", "build_model_segment", "quick_refresh_model"].includes(tool.name));
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal(tool.outputSchema.type, "object");
     if (tool.name === "get_measure_details" || tool.name === "get_dimension_details") {
@@ -90,6 +91,9 @@ test("调用前校验模型 Alias、写入请求 ID、过滤条件和分页边�
     ["quick_refresh_model", { ...model, requestId: "bad" }],
     ["create_model_from_sql", { ...model, requestId, sqls: [] }],
     ["create_model_from_sql", { ...model, requestId, sqls: ["   "] }],
+    ...[[], ["ORDERS"], ["DW.*"], ["DW.S.T"], ["DW. "], ["DW.T", "dw.t"]].map(tables =>
+      ["load_tables", { project: "sales", tables, requestId }]),
+    ["load_tables", { project: "sales", tables: ["DW.T"] }],
     ["build_model_segment", { ...model, requestId, start: "9", end: "9" }],
     ["build_model_segment", { ...model, requestId, start: "10", end: "9" }],
     ["build_model_segment", { ...model, requestId, start: "0", end: "9223372036854775808" }],

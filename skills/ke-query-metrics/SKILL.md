@@ -1,9 +1,25 @@
 ---
 name: ke-query-metrics
-description: 按度量和维度从 Kyligence Enterprise（KE）模型查询指标数据。用户想要某个模型的指标数值、按维度分组或筛选后的汇总（例如“按地区看销售额”“上个月的订单数”），或想了解模型有哪些度量、维度及其口径时使用。依赖 KE MCP 的 get_measure_details、get_dimension_details、execute_query。
+description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模型指标。适用于“查询表的前 100 行”“运行只读 SQL”“按地区看销售额”或查看模型度量与维度。使用 query_sql、get_measure_details、get_dimension_details、execute_query。
 ---
 
-# 查询 KE 指标
+# 查询 KE 源表和指标
+
+## 读取源表明细
+
+查表的前 N 行或执行用户给出的只读查询时，使用 `query_sql`，传入 `project`、`sql` 和可选的 `limit`。使用完整表名。未指定顺序时若采用了订单号等排序键，应说明排序方式。示例保留订单明细的全部字段。
+
+```json
+{
+  "project": "ke_mcp_ssb_sample",
+  "sql": "SELECT * FROM SSB.LINEORDER ORDER BY LO_ORDERKEY, LO_LINENUMBER LIMIT 100",
+  "limit": 100
+}
+```
+
+每次一条 SELECT，可包含 CTE、JOIN、聚合和 ORDER BY。默认返回 100 行，上限 1000。列顺序以 `columns` 为准，按原精度展示字符串值并保留 null。保留查询 ID，说明排序和返回行数。`truncated=true` 表示还有结果，`null` 表示上游限制使完整性未知。SQL 自身的 LIMIT 也定义查询的结果范围。源表数据通过 KE 下推读取，覆盖范围由源表决定。
+
+## 按模型指标查询
 
 `execute_query` 只接受模型内的字段 ID，不接受 SQL。先读字段详情选出 ID，再查询，最后按返回的列解释结果。宿主中没有这些工具时，请用户按 https://github.com/jlfsdtc/Kylin-MCP 的 README 连接 KE MCP 服务。
 

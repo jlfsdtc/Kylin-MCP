@@ -7,11 +7,11 @@ export const tableInput = z.strictObject({ project: nonblank, database: nonblank
 export const tableItem = tableRef.extend({ identity: nonblank, sourceType: z.int() });
 const loadedTable = z.object({
   name: nonblank, database: nonblank.optional(), identity: nonblank.optional(),
-  source_id: z.string().nullish(), source_type: z.int(),
+  source_id: z.string().nullish(), source_type: z.int(), columns: z.unknown().optional(),
 });
-const groups = z.object({ databases: z.array(z.object({
-  dbname: nonblank, source_id: z.string().nullish(), size: z.int32().nonnegative(), tables: z.array(loadedTable),
-})) });
+const group = z.object({ dbname: nonblank, source_id: z.string().nullish(), tables: z.array(loadedTable) });
+const groups = z.object({ databases: z.array(group.extend({ size: z.int32().nonnegative() })) });
+const exactResult = z.object({ databases: z.array(group) });
 const projectConfig = z.object({ name: nonblank, override_kylin_properties: z.record(z.string(), z.unknown()).nullish() });
 
 export async function sourceTypes(project: string, signal: AbortSignal) {
@@ -45,6 +45,29 @@ export async function sourceTypes(project: string, signal: AbortSignal) {
 
 function compare(left: string, right: string) {
   return left < right ? -1 : left > right ? 1 : 0;
+}
+
+export function tableIdentity(sourceId: string | null, raw: string) {
+  return ((sourceId ? sourceId + "_" : "") + raw).toUpperCase();
+}
+
+export async function findLoadedTable(project: string, sourceId: string | null, raw: string, types: string, signal: AbortSignal) {
+  const identity = tableIdentity(sourceId, raw);
+  const query = new URLSearchParams({
+    project, table: identity, source_type: types, ext: "false", is_fuzzy: "false", page_offset: "0", page_size: "2",
+  });
+  const data = exactResult.parse(await keGet("/api/tables/project_tables", query, "v4", signal));
+  const matches = data.databases.flatMap(g => g.tables.flatMap(t => {
+    const database = t.database ?? g.dbname;
+    if ((database + "." + t.name).toUpperCase() !== identity) return [];
+    const source = t.source_id === undefined ? g.source_id : t.source_id;
+    if ((source || null) !== sourceId || (t.identity ?? identity).toUpperCase() !== identity ||
+        database.toUpperCase() !== g.dbname.toUpperCase())
+      throw new ToolError("MODEL_CONFLICT", "加载表的来源或标识与请求不符。");
+    return [{ ...t, database, identity }];
+  }));
+  if (matches.length > 1) throw new ToolError("MODEL_CONFLICT", "已加载表的标识不唯一。");
+  return matches.at(0);
 }
 
 export async function listTables(input: z.output<typeof tableInput>, signal: AbortSignal) {

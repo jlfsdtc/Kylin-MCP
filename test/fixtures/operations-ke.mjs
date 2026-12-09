@@ -122,18 +122,20 @@ function serve(s, path, q, body, method) {
     };
   }
   if (path === "/api/tables/project_tables") {
-    const database = s.identity.split(".")[0];
+    const identity = q.get("table");
+    const [database, name] = identity.split(".");
+    const catalog = s.loadedTables ?? {};
+    const seeded = s.loaded && s.identity === identity;
     return {
-      databases: s.loaded
+      databases: seeded || Object.hasOwn(catalog, identity)
         ? [
             {
               dbname: database,
-              source_id: s.source,
+              source_id: seeded ? s.source : catalog[identity],
               tables: [
                 {
                   database,
-                  name: "ORDERS",
-                  identity: s.identity,
+                  name, identity,
                   source_type: 9,
                   columns: [
                     { name: "REGION", datatype: "varchar(30)" },
@@ -148,9 +150,20 @@ function serve(s, path, q, body, method) {
     };
   }
   if (path === "/api/tables") {
-    if (flags.includes("load-fail")) return { failed: body.tables, loaded: [] };
-    s.loaded = true;
-    return { failed: [], loaded: [s.identity] };
+    assert.equal(method, "POST");
+    assert.equal(body.need_sampling, false);
+    if (flags.includes("load-limit")) return Response.json({ code: "999", error_code: "KE-010007011" }, { status: 500 });
+    const loaded = [], failed = [];
+    s.loadedTables ??= {};
+    for (const table of body.tables) {
+      const identity = ((body.source_id ? body.source_id + "_" : "") + table).toUpperCase();
+      if (flags.includes("load-fail") || s.rejectTables?.includes(table)) failed.push(table);
+      else if (!s.omitTables?.includes(table)) {
+        s.loadedTables[identity] = body.source_id;
+        loaded.push(identity);
+      }
+    }
+    return s.loadReceipt ?? { failed, loaded };
   }
   if (path.endsWith("/suggest_model")) {
     if (flags.includes("no-candidate")) return { new_models: [], reused_models: [{}] };
@@ -344,6 +357,7 @@ globalThis.fetch = async (url, opts) => {
     );
     data = serve(s, path, url.searchParams, body, method);
     lost =
+      (path === "/api/tables" && flags.includes("load-lost")) ||
       (path.endsWith("/partition") && s.flags.some(f => f === "partition-drop-before" || f === "partition-drop-after")) ||
       (path.endsWith("/segments") &&
         method !== "GET" &&

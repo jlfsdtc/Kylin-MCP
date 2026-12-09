@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { keGet, keWrite } from "./ke-client.js";
-import { sourceTypes } from "./loaded-tables.js";
+import { findLoadedTable, sourceTypes, tableIdentity } from "./loaded-tables.js";
+import { submitTableLoad } from "./load-tables.js";
 import { findModel, checkIdentity, joinTable } from "./model-reader.js";
 import { kePages } from "./catalog-pages.js";
 import { identifier } from "./sql.js";
@@ -18,53 +19,16 @@ export const sqlCreateInput = z.strictObject({ ...model, sqls: z.array(nonblank)
 type Create = Input | z.output<typeof sqlCreateInput>;
 const upper = (s: string) => s.toUpperCase();
 const column = z.object({ name: nonblank, datatype: nonblank, cc_expr: z.string().nullish() });
-const loaded = z.object({
-  databases: z.array(
-    z.object({
-      dbname: nonblank,
-      source_id: z.string().nullish(),
-      tables: z.array(
-        z.object({
-          database: nonblank,
-          name: nonblank,
-          source_id: z.string().nullish(),
-          identity: nonblank.optional(),
-          source_type: z.int(),
-          columns: z.array(column),
-        })
-      ),
-    })
-  ),
-});
 
 async function lookupTable(input: Input, signal: AbortSignal) {
   const ref = input.tableRef;
   if ([ref.database, ref.table].some((s) => s.includes(".")))
     throw new ToolError("UNSUPPORTED_SEMANTIC", "KE 表加载接口要求分别提供库名和表名。");
-  const db = (ref.sourceId ? ref.sourceId.toUpperCase() + "_" : "") + ref.database;
-  const identity = upper(db + "." + ref.table);
-  const query = new URLSearchParams({
-    project: input.project,
-    table: identity,
-    source_type: await sourceTypes(input.project, signal),
-    ext: "false",
-    is_fuzzy: "false",
-    page_offset: "0",
-    page_size: "2",
-  });
-  const data = loaded.parse(await keGet("/api/tables/project_tables", query, "v4", signal));
-  const matches = data.databases.flatMap((g) =>
-    g.tables
-      .filter((t) => upper(t.database + "." + t.name) === identity)
-      .map((t) => ({ ...t, source: t.source_id === undefined ? g.source_id : t.source_id }))
-  );
-  if (!matches.length) return;
-  const t = matches[0];
-  if (matches.length !== 1 || (t.source || null) !== ref.sourceId || upper(t.identity ?? identity) !== identity) {
-    throw new ToolError("MODEL_CONFLICT", "加载表的来源或标识与请求不符。");
-  }
+  const t = await findLoadedTable(input.project, ref.sourceId, ref.database + "." + ref.table,
+    await sourceTypes(input.project, signal), signal);
+  if (!t) return;
   if (t.source_type === 1) throw new ToolError("UNSUPPORTED_SEMANTIC", "流式来源不支持单表批建模。");
-  return { identity, database: t.database, name: t.name, columns: t.columns };
+  return { identity: t.identity, database: t.database, name: t.name, columns: z.array(column).parse(t.columns) };
 }
 
 const rawModel = z.object({
@@ -206,19 +170,9 @@ async function tablePlan(input: Input, store: OperationStore, signal: AbortSigna
   const ref = input.tableRef;
   if (!table) {
     const raw = ref.database + "." + ref.table;
-    const expected = upper((ref.sourceId ? ref.sourceId + "_" : "") + raw);
+    const expected = tableIdentity(ref.sourceId, raw);
     await store.send("load", ref, async () => {
-      const data = z
-        .object({ loaded: z.array(nonblank), failed: z.array(nonblank) })
-        .parse(
-          await keWrite(
-            "POST",
-            "/api/tables",
-            { project: input.project, tables: [raw], source_id: ref.sourceId, need_sampling: false },
-            "v4",
-            signal
-          )
-        );
+      const data = await submitTableLoad(input.project, ref.sourceId, [raw], signal);
       if (data.failed.length) throw new ToolError("UPSTREAM_ERROR", "KE 报告目标表加载失败。", 422);
       if (!data.loaded.some((v) => upper(v) === expected || upper(v) === upper(raw))) throw Error();
       return expected;

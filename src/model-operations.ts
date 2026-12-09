@@ -3,6 +3,7 @@ import { z } from "zod";
 import { connection, keGet, keWrite } from "./ke-client.js";
 import { kePage, kePages } from "./catalog-pages.js";
 import { createInput, ensureCreated, sqlCreateInput } from "./create-model.js";
+import { loadTables, loadTablesInput, loadTablesOutput } from "./load-tables.js";
 import { buildPartition, buildRange, buildSegmentInput, checkBatchModel, checkBuildPartition, checkBuildRange, ensureBuildPartition, type SegmentBuild } from "./build-segment.js";
 import { checkIdentity, findModel, modelItem, readSegments, resolveModel } from "./model-reader.js";
 import { DefinitiveWriteError, digest, OperationStore, unknownSubmission } from "./operation-store.js";
@@ -16,7 +17,7 @@ const refreshInput = z.strictObject({
 type Create = z.output<typeof createInput>;
 type Refresh = z.output<typeof refreshInput>;
 type JobInput = Create | Refresh | SegmentBuild;
-type WriteInput = JobInput | z.output<typeof sqlCreateInput>;
+type WriteInput = JobInput | z.output<typeof sqlCreateInput> | z.output<typeof loadTablesInput>;
 type Match = Awaited<ReturnType<typeof resolveModel>>;
 type Segments = Awaited<ReturnType<typeof readSegments>>["segments"];
 const phases = z.enum(["SUBMITTED", "SUCCEEDED", "PARTIAL_FAILURE", "FAILED"]);
@@ -68,7 +69,7 @@ async function authorize(input: WriteInput, signal: AbortSignal) {
       if (Number.isFinite(serverTime)) since = serverTime;
     })
   );
-  const permission = "tableRef" in input || "sqls" in input ? "MANAGEMENT" : "OPERATION";
+  const permission = "tableRef" in input || "sqls" in input || "tables" in input ? "MANAGEMENT" : "OPERATION";
   const data = await kePage(
     "/api/projects",
     { project: input.project, exact: "true", permission },
@@ -80,8 +81,8 @@ async function authorize(input: WriteInput, signal: AbortSignal) {
   const rows = z.array(z.object({ name: nonblank })).parse(data.value);
   if (rows.length !== 1 || rows[0].name.toUpperCase() !== input.project.toUpperCase())
     throw new ToolError("PERMISSION_DENIED", "当前用户没有该项目所需的操作权限。");
-  // 提交或重放作业时重新鉴权。仅保存 SQL 模型无需读取作业。
-  if (!("sqls" in input))
+  // 仅提交或重放作业需要读取项目作业。
+  if (!("sqls" in input) && !("tables" in input))
     await kePage("/api/jobs", { project: rows[0].name, time_filter: "0" }, "v4", 0, 1, signal);
   return { instance: url.href.replace(/\/$/, ""), project: rows[0].name, principal: me.username, since };
 }
@@ -334,6 +335,8 @@ function readiness(match: Match, plan: Plan, segments: Segments, phase: z.output
 async function run(original: WriteInput, signal: AbortSignal) {
   const auth = await authorize(original, signal);
   const input = { ...original, project: auth.project, requestId: original.requestId.toLowerCase() };
+  const key = digest([auth.instance, auth.principal, auth.project, input.requestId]);
+  if ("tables" in input) return loadTables(input, key, signal);
   const alias = input.modelAlias.toUpperCase();
   let params: unknown[];
   if ("tableRef" in input) {
@@ -353,7 +356,7 @@ async function run(original: WriteInput, signal: AbortSignal) {
   const creating = "tableRef" in input || "sqls" in input;
   const first = creating ? await findModel(input, signal) : await resolveModel(input, signal);
   const store = await OperationStore.open(
-    digest([auth.instance, auth.principal, auth.project, input.requestId]),
+    key,
     digest(params),
     creating ? undefined : first?.uuid
   );
@@ -454,6 +457,10 @@ async function run(original: WriteInput, signal: AbortSignal) {
 }
 
 export function registerModelOperations(server: McpServer) {
+  server.registerTool("load_tables", {
+    description: "从一个数据源按库名.表名批量加载项目表元数据。省略 sourceId 使用默认源。用原 requestId 复核已加载表。",
+    inputSchema: loadTablesInput, outputSchema: loadTablesOutput, annotations: { readOnlyHint: false },
+  }, (input, { signal }) => readResult(() => run(input, signal)));
   server.registerTool(
     "quick_create_model",
     {

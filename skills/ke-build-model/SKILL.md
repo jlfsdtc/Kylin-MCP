@@ -1,6 +1,6 @@
 ---
 name: ke-build-model
-description: 在 Kyligence Enterprise（KE）中从单表或 SQL 建模，按时间范围构建新分段，或刷新已有分段并跟踪作业。适用于“建星型模型”“构建 1992 年数据”“刷新这个模型”或复核写请求。使用 quick_create_model、create_model_from_sql、build_model_segment、quick_refresh_model。
+description: 在 Kyligence Enterprise（KE）中加载数仓表，从单表或 SQL 建模，按时间范围构建新分段，或刷新已有分段并跟踪作业。适用于“加载表”“建星型模型”“构建 1992 年数据”“刷新这个模型”或复核写请求。使用 load_tables、quick_create_model、create_model_from_sql、build_model_segment、quick_refresh_model。
 ---
 
 # 创建和刷新 KE 模型
@@ -16,6 +16,20 @@ description: 在 Kyligence Enterprise（KE）中从单表或 SQL 建模，按时
 3. 任何参数变化都是新操作，需要新的 UUID，否则返回 `REQUEST_CONFLICT`。省略 `segmentIds` 或 `dimensionColumns` 与显式列出也算不同参数。
 4. 应答为 `SUBMISSION_UNKNOWN` 或请求超时时，只用原 `requestId` 和原参数复核，不要换新 ID 重试，否则可能重复提交。
 5. 复核须在同一 KE 实例、同一用户身份、同一登记目录（`KE_OPERATION_DIR`，默认 `~/.ke-mcp`）下进行。
+
+## 加载项目表（load_tables）
+
+用户要求加载表时，使用项目写权限调用 `load_tables`。每个请求对应一个数据源。`sourceId` 省略或传 `null` 表示默认源。若要求加载某库的全部表，先按该库和来源翻完 `list_dw_tables`，将每行的原始 `database` 与 `table` 拼为 `库名.表名`。
+
+```json
+{
+  "project": "ke_mcp_ssb_sample",
+  "tables": ["SSB.LINEORDER", "SSB.CUSTOMER"],
+  "requestId": "<新生成的 UUID>"
+}
+```
+
+成功返回的 `loaded` 包括原先已加载的表，可直接用其中的项目表标识编写建模 SQL。部分失败时报告 `loaded`、`failed`、`unknown`。收到 `SUBMISSION_UNKNOWN` 时以原请求复核。
 
 ## 从表建模：quick_create_model
 
@@ -42,7 +56,7 @@ description: 在 Kyligence Enterprise（KE）中从单表或 SQL 建模，按时
 
 ## 用 SQL 建模（create_model_from_sql）
 
-需要 JOIN、多种聚合或用户已给出建模 SQL 时，使用 `create_model_from_sql`。在半自动项目中以项目管理权限调用，目标 Alias 应尚未使用。用 `list_tables` 确认事实表和维表均已加载，SQL 中使用项目内实际的库名和表名。缺少的表须先加载到项目。
+需要 JOIN、多种聚合或用户已给出建模 SQL 时，使用 `create_model_from_sql`。在半自动项目中以项目管理权限调用，目标 Alias 应尚未使用。用 `list_tables` 确认事实表和维表均已加载，用 `load_tables` 补齐缺少的表。SQL 中使用项目表标识。
 
 ```json
 {

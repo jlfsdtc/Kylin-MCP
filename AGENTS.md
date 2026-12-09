@@ -27,7 +27,9 @@
 - **分段范围。** 时间分段读 `date_range_start` 和 `date_range_end`，Kafka 分段读 `source_offset_start` 和 `source_offset_end`。两类边界都映射为 `range.start` 和 `range.end` 的十进制字符串，保留 64 位精度。刷新在读取分段前检查模型类型，仅支持普通批模型。
 - **按范围构建。** `src/build-segment.ts` 校验半开区间、普通批模型、时间分区及重叠。`build_model_segment` 可为无分段的未分区模型初始化分区，单独登记 `partition` 的发送权。回读分区与 UUID 后，向 UUID 的 `segments` 路径提交明确的两个毫秒边界。保留分区和目标范围，按实际作业范围复核。
 - **指标查询。** 从已解析模型的字段 ID 生成 SQL，复用详情中的 `queryable` 判断。返回的 `columns[].name` 按 SELECT 顺序取字段名称，维度在前，度量在后。先处理 KE 拒绝、超时或部分结果，再校验成功应答的非空 `queryId`。错误保留可用的诊断字段。返回 `NATIVE` 结果前核对全部命中均指向该模型 UUID。`CONSTANTS` 允许空命中并保留原行。下推或命中其他模型时丢弃行数据。
+- **源表查询。** `query_sql` 在 `src/source-sql.ts` 解析单条 Hive SELECT、验证查询节点和内置函数、限制最终结果行数。将重新生成的 SQL 送入 KE 的下推查询接口。共享指标查询的完整性检查与分页投影，使用 KE 的列名和类型，验证下推或常量来源。对外错误和日志均不包含 SQL 或结果行。
 - **写入目标。** SQL 建模先调用 `suggest_model`，再用 `model_recommendation` 保存候选。首次构建与刷新均按 Alias 核对 UUID，再向 UUID 路径提交。刷新将首次解析的 UUID 与请求摘要在同一 SQLite 事务内登记，冻结旧段和提交前均核对该 UUID。重放旧库记录时沿用已冻结的 UUID。
+- **独立加载表。** `load_tables` 在 `src/load-tables.ts` 按数据源和项目表标识核对目标，以一次 v4 `POST /api/tables` 加载缺少的表，固定 `need_sampling=false`。与单表建模共用提交和精确查表逻辑。重放从登记库取发送记录和明确失败项，通过项目表目录复核结果。
 - **多表 SQL 建模。** `create_model_from_sql` 使用当前项目已加载表。按原顺序将 `sqls` 交给 KE 生成建议，核对唯一的新批模型、候选 UUID、索引布局和全部 SQL 的覆盖情况。保存前检查 Alias 和候选 UUID 是否占用，回读时核对模型结构及基础索引。该操作只保存元数据，登记库只存摘要和复核信息，原始 SQL 不进入登记库或调用日志。
 - **首次构建冲突。** 提交前再次核对空段前提。若回执或只读复核证实 KE 在并发建段后实际提交了 `INDEX_REFRESH`，持久保存并返回 `MODEL_CONFLICT`、`actualJobType` 和实际 `jobIds`。重放这些作业 ID 前重新鉴权并核对模型身份。
 - **发送与重放。** 请求键包含 KE 实例、认证主体、项目和 `requestId`。本地原子领取步骤发送权后才发起远程写入。刷新阶段的 `KE-010022210`、`KE-010022216` 和 `KE-010022217` 可证明 KE 在创建作业前已拒绝请求，即使 HTTP 为 500 也保存失败及 `upstreamCode`。网络超时或含义未明的 5xx 进入只读复核。
