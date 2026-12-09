@@ -5,21 +5,21 @@ description: 在 Kyligence Enterprise（KE）中加载数仓表，从单表或 S
 
 # 加载 KE 表、创建模型和构建或刷新分段
 
-建模和刷新会写入 KE。提交前根据用户请求确定项目、输入表和目标模型 Alias。快速单表建模和分段刷新还会启动构建作业。宿主中没有这些工具时，请用户按 https://github.com/jlfsdtc/Kylin-MCP 的 README 连接 KE MCP 服务。
+只要求加载表时，用 `load_tables` 将表元数据加入项目。创建单表模型并首次全量构建用 `quick_create_model`。创建星型模型用 `create_model_from_sql` 保存 JOIN 和聚合定义，再按用户要求用 `build_model_segment` 构建指定时间范围。重算已有段用 `quick_refresh_model`。
 
 ## requestId 规则
 
 每个写调用都带 `requestId`。服务把它和参数摘要登记在本地，重复发送同一请求不会产生重复作业。
 
 1. 每个新的业务操作用工具生成一个新的随机 UUID，例如 `uuidgen` 或 `python3 -c "import uuid; print(uuid.uuid4())"`，不要手写，也不要复用文档示例中的值。与旧请求撞号且参数相同时，服务会把它当作复核，不提交新作业。把 `requestId` 连同原参数告诉用户，之后查进度要用。
-2. 相同 `requestId` 加相同参数是只读复核，用于查看进度和处理超时。
-3. 任何参数变化都是新操作，需要新的 UUID，否则返回 `REQUEST_CONFLICT`。省略 `segmentIds` 或 `dimensionColumns` 与显式列出也算不同参数。
+2. 查看进度或处理超时时，原样重放请求。已发送但结果未知的步骤只读复核。多步骤请求在确认前一步成功后，可继续提交尚未发送的步骤，例如首次构建或初始化分区后的建段。
+3. 改变业务参数时为新操作生成 UUID，否则返回 `REQUEST_CONFLICT`。加载表清单按忽略大小写的集合计算摘要，建模 SQL 保留原文和顺序。省略 `segmentIds` 或 `dimensionColumns` 与显式列出也算不同参数。
 4. 应答为 `SUBMISSION_UNKNOWN` 或请求超时时，只用原 `requestId` 和原参数复核，不要换新 ID 重试，否则可能重复提交。
 5. 复核须在同一 KE 实例、同一用户身份、同一登记目录（`KE_OPERATION_DIR`，默认 `~/.ke-mcp`）下进行。
 
 ## 加载项目表（load_tables）
 
-用户要求加载表时，使用项目写权限调用 `load_tables`。每个请求对应一个数据源。`sourceId` 省略或传 `null` 表示默认源。若要求加载某库的全部表，先按该库和来源翻完 `list_dw_tables`，将每行的原始 `database` 与 `table` 拼为 `库名.表名`。
+使用项目管理权限（`MANAGEMENT`）调用 `load_tables`。每个请求对应一个数据源，`sourceId` 省略或传 `null` 表示默认源。若要求加载某库的全部表，先按该库和来源翻完 `list_dw_tables`，将每行的原始 `database` 与 `table` 拼为 `库名.表名`。传至少一张表，表名按忽略大小写比较，重复项和通配符会被拒绝。
 
 ```json
 {
@@ -29,7 +29,7 @@ description: 在 Kyligence Enterprise（KE）中加载数仓表，从单表或 S
 }
 ```
 
-成功返回的 `loaded` 包括原先已加载的表，可直接用其中的项目表标识编写建模 SQL。部分失败时报告 `loaded`、`failed`、`unknown`。收到 `SUBMISSION_UNKNOWN` 时以原请求复核。
+成功返回的 `loaded` 按输入顺序包含已核实的项目表标识，含原先已加载的同源表，可直接用于建模 SQL。部分失败时分别报告 `loaded`、`failed`、`unknown`。收到 `SUBMISSION_UNKNOWN` 时以原请求复核。若 KE 以 `KE-010007011` 在加载前拒绝整批，将清单拆小，每批使用新 UUID。
 
 ## 从表建模：quick_create_model
 
@@ -108,11 +108,12 @@ description: 在 Kyligence Enterprise（KE）中加载数仓表，从单表或 S
 | `readiness` | 模型当前能否查询目标范围：`READY` 可查询，`PENDING` 等待作业，`OFFLINE` 作业已结束但模型处于离线，`UNKNOWN` 无法确认。 |
 | `jobIds`、`modelId` | 本次请求的 KE 作业 ID 和模型 UUID。 |
 | `tableIdentity` | `quick_create_model` 返回的 KE 表标识。 |
-| `targetSegmentIds`、`jobs[]` | 仅刷新返回。前者是被刷新的原段，`jobs[].targetSegments` 是作业生成的新段。 |
+| `targetSegmentIds` | 仅刷新返回，记录此次选定的旧段。 |
+| `jobs[]` | 按范围构建和刷新均返回。各项含 `jobId`、`status` 和 `targetSegments`，可按作业追踪实际处理的新段。 |
 
 - 汇报时分开说明 `phase` 和 `readiness`，并给出 `requestId` 与 `jobIds`。两者可以不同步：同一范围后来又被刷新时，旧请求的 `phase` 不变，`readiness` 反映当前分段。
 - 查进度时用原参数重新调用，间隔至少一分钟，不要密集轮询。用户不需要等待时，交付 `requestId` 后结束即可。
-- 首次构建完成前模型为 `OFFLINE`，`list_models` 默认不显示，传 `status: "OFFLINE"` 可见。作业完成后 KE 自动上线模型，`readiness=READY` 后即可查询指标。
+- 新模型可用 `list_models` 的 `status="OFFLINE"` 查找。用 `phase` 确认作业是否完成，按 `readiness=READY` 确认目标范围可查。作业终结后模型仍可能处于 `OFFLINE`。
 
 ## 错误处理
 
@@ -129,5 +130,5 @@ description: 在 Kyligence Enterprise（KE）中加载数仓表，从单表或 S
 | `NO_REFRESHABLE_SEGMENTS` | 模型还没有分段，无可刷新内容。 |
 | `INVALID_ARGUMENT` | 分段 ID 不属于该模型或已被替换、ID 重复，或维度列不可见、不是标量列。重读详情后修正，参数变了要用新 UUID。 |
 | `UNSUPPORTED_SEMANTIC` | 项目不是半自动模式、表来自流式来源，或模型类型不支持刷新。直接说明限制，不要重试。 |
-| `PERMISSION_DENIED` | 建模需要项目管理权限，刷新需要运维权限。首次构建和刷新还需要读取项目作业的权限。 |
+| `PERMISSION_DENIED` | 加载表与两种建模工具按项目 `MANAGEMENT` 鉴权，建段与刷新按 `OPERATION` 鉴权。单表快速建模、建段和刷新还需读取项目作业。初始化分区时 KE 另行检查项目写权限。 |
 | `OPERATION_STORE_UNAVAILABLE` | 本地登记库不可用。请用户检查登记目录的权限和 Node.js 版本（需 22.13 以上），修复后用原请求重试。 |

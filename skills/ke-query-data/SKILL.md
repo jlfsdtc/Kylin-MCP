@@ -17,7 +17,7 @@ description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模�
 }
 ```
 
-每次一条 SELECT，可包含 CTE、JOIN、聚合和 ORDER BY。默认返回 100 行，上限 1000。列顺序以 `columns` 为准，按原精度展示字符串值并保留 null。保留查询 ID，说明排序和返回行数。`truncated=true` 表示还有结果，`null` 表示上游限制使完整性未知。SQL 自身的 LIMIT 也定义查询的结果范围。源表数据通过 KE 下推读取，覆盖范围由源表决定。
+每次一条 Hive SELECT，最多 65,536 个字符，可包含 CTE、JOIN、聚合和 ORDER BY。默认返回 100 行，上限 1000。源表数据走 KE 下推，覆盖范围由源表决定。按 `columns` 的列名和顺序展示 `rows`，保留字符串精度和 null。汇报 `queryId`、`returnedRows` 和排序方式。`truncated=true` 表示还有行，`null` 表示无法确定完整性。示例中的 SQL 已限定 100 行，`truncated=false` 只说明这条查询的结果完整。
 
 ## 按模型指标查询
 
@@ -31,7 +31,7 @@ description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模�
    - 只用 `queryable=true` 的字段。为 `false` 时把 `reason` 转述给用户。
    - 多个字段都可能对应用户的说法时（例如两个“金额”度量），说明所选字段及依据，口径差别大时先问用户。
    - 展示字段时保留 `comment` 原文，空字符串和 `null` 含义不同，不要互换。
-3. **核对数据范围。** 调用 `get_model_details`，看 `partition` 和 `segments`。查询只覆盖已构建的分段：`partition` 为 `null` 的模型是全量构建，有分区的模型只含各分段 `range` 内的数据。
+3. **核对数据范围。** 调用 `get_model_details` 查看模型状态、分区和已有分段。新保存的模型可能仍无分段。`partition=null` 表示没有分区，已构建的全量段或已就绪的时间段决定当前查询覆盖范围。
 4. **查询。** 调用 `execute_query`。
 5. **解释结果。** 见下文“读取结果”。
 
@@ -43,6 +43,8 @@ description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模�
 | `dimensionIds` | 分组维度，不能重复。省略时返回整体聚合的一行。 |
 | `filters` | 条件之间为 AND。筛选用的维度不必出现在 `dimensionIds` 中。 |
 | `limit` | 默认 100，上限 1000。 |
+
+例如，按供应商大区统计客户国家数，优先选择按客户国家列精确去重的可查询度量，以供应商大区为维度。若模型只有行数度量，可按“大区、国家”两维分组，在 `truncated=false` 时逐区统计非空国家组数，与 SQL 的 `COUNT(DISTINCT …)` 口径一致。
 
 过滤条件有三种形式，不能多带或少带字段：
 
@@ -85,7 +87,7 @@ description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模�
 - **列与行。** `columns` 先是维度后是度量，各自按请求中的 ID 顺序排列，`columns[].name` 是字段名称。`rows` 的每个单元格是字符串或 `null`，数值也以字符串返回，展示时保留原有精度。
 - **排序。** 行按分组维度排序，不按度量排序。用户要“前 N 名”时，取回全部分组后自行排序，并且仅在 `truncated=false` 时给出排名。
 - **截断。** `truncated=false` 表示结果完整，`true` 表示超过 `limit` 只返回了一部分，`null` 表示 KE 在上游截断、完整性无法确定。后两种情况要告诉用户，并用过滤条件缩小范围或调大 `limit`。
-- **数据范围。** 模型有分区时，在回答中写明分段覆盖的区间，不要把合计或排名说成全部数据。条件落在未构建的范围时，KE 可能返回空结果或 `null` 而不报错，这表示该范围尚未构建，不是数值为 0。用户要求补齐时间范围时，按 `ke-load-and-model` 的 `build_model_segment` 流程构建缺少的分段。
+- **数据范围。** 模型有分区时，在回答中写明分段覆盖的区间，不要把合计或排名说成全部数据。若筛选区间没有已就绪的分段，应说明覆盖缺口。空行或 `null` 本身不足以判断是否已构建，也不足以推断源表指标为零。用户要求补齐时间范围时，按 `ke-load-and-model` 的 `build_model_segment` 流程构建缺少的分段。
 - **来源。** 在回答中保留 `queryId`。`engineType=CONSTANTS` 且 `matchedModelId=null` 是有效的常量结果，照常使用返回的行。
 - **派生指标。** 占比、同比、均值等需要用返回的行自行计算，并说明算法。
 
@@ -93,12 +95,12 @@ description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模�
 
 | `code` | 含义与处理 |
 | --- | --- |
-| `INVALID_ARGUMENT` | 字段 ID 不属于该模型、ID 重复、过滤值与维度类型或范围不符。重读字段详情后修正。 |
+| `INVALID_ARGUMENT` | 源表查询检查是否为单条受支持的 SELECT 及内置函数。模型查询检查字段 ID、重复选择、过滤值和维度类型。 |
 | `UNSUPPORTED_SEMANTIC` | 字段不可查询（`message` 给出原因），或该维度类型不支持这种过滤。换字段或向用户说明限制。 |
 | `NO_MATCHING_INDEX` | 模型的索引无法回答这组字段。查询只走模型索引，不下推到数仓。常见原因是维度组合未被索引覆盖、模型不在线，或日期条件落在未构建的分段之外。减少维度后重试，或用 `get_model_details` 查看模型状态和分段范围。 |
 | `MODEL_MISMATCH` | KE 用下推或其他模型作答，行数据已丢弃。如实报告，不提供数值。常见于目标模型离线或首次构建未完成，而同一事实表的其他模型能作答，可用 `get_model_details` 核对状态。 |
 | `UPSTREAM_ERROR` | KE 拒绝、超时或只返回部分结果。模型没有就绪分段时也可能得到这类错误。转述应答中已有的 `queryId` 和 `upstreamCode`，没有就不提。 |
-| `INCOMPATIBLE_RESPONSE` | KE 应答无法确认来源，例如用表快照作答，行数据已丢弃。直接报告。 |
+| `INCOMPATIBLE_RESPONSE` | KE 应答缺少必要字段、行宽与列数不符或来源无法核实。例如源表 SQL 返回了模型索引命中，报告错误并保留可用的 `queryId`。 |
 | `NOT_FOUND_OR_FORBIDDEN`、`PERMISSION_DENIED` | 模型不存在、不可见，或当前用户无权查询。 |
 
 Alias 改指另一个模型后，原来的字段 ID 和游标都作废，从字段详情的首页重新读取。
