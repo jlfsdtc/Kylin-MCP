@@ -1,5 +1,5 @@
 ---
-name: ke-query-metrics
+name: ke-query-data
 description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模型指标。适用于“查询表的前 100 行”“运行只读 SQL”“按地区看销售额”或查看模型度量与维度。使用 query_sql、get_measure_details、get_dimension_details、execute_query。
 ---
 
@@ -85,7 +85,7 @@ description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模�
 - **列与行。** `columns` 先是维度后是度量，各自按请求中的 ID 顺序排列，`columns[].name` 是字段名称。`rows` 的每个单元格是字符串或 `null`，数值也以字符串返回，展示时保留原有精度。
 - **排序。** 行按分组维度排序，不按度量排序。用户要“前 N 名”时，取回全部分组后自行排序，并且仅在 `truncated=false` 时给出排名。
 - **截断。** `truncated=false` 表示结果完整，`true` 表示超过 `limit` 只返回了一部分，`null` 表示 KE 在上游截断、完整性无法确定。后两种情况要告诉用户，并用过滤条件缩小范围或调大 `limit`。
-- **数据范围。** 模型有分区时，在回答中写明分段覆盖的区间，不要把合计或排名说成全部数据。条件落在未构建的范围时，KE 可能返回空结果或 `null` 而不报错，这表示该范围尚未构建，不是数值为 0。用户要求补齐时间范围时，按 `ke-build-model` 的 `build_model_segment` 流程构建缺少的分段。
+- **数据范围。** 模型有分区时，在回答中写明分段覆盖的区间，不要把合计或排名说成全部数据。条件落在未构建的范围时，KE 可能返回空结果或 `null` 而不报错，这表示该范围尚未构建，不是数值为 0。用户要求补齐时间范围时，按 `ke-load-and-model` 的 `build_model_segment` 流程构建缺少的分段。
 - **来源。** 在回答中保留 `queryId`。`engineType=CONSTANTS` 且 `matchedModelId=null` 是有效的常量结果，照常使用返回的行。
 - **派生指标。** 占比、同比、均值等需要用返回的行自行计算，并说明算法。
 

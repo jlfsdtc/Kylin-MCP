@@ -44,7 +44,11 @@ npm run build
 
 ## 安装技能
 
-[skills](skills) 下的三个技能教代理如何使用这些工具：`ke-explore` 浏览项目、表、模型和分段，`ke-query-metrics` 按度量和维度查询指标，`ke-build-model` 建模、刷新分段并跟踪作业。在已连接 KE MCP 的项目中运行以下命令，按提示选择技能和代理。该命令行工具需要 Node.js 22.20 或更高版本。
+- [ke-browse-catalog](skills/ke-browse-catalog/SKILL.md) 浏览项目、表、模型、分段和近期作业。
+- [ke-query-data](skills/ke-query-data/SKILL.md) 用只读 SQL 查询源表，或按模型的维度和度量查询指标。
+- [ke-load-and-model](skills/ke-load-and-model/SKILL.md) 加载数仓表、创建模型、构建或刷新分段，并跟踪作业。
+
+在已连接 KE MCP 的项目中运行以下命令，按提示选择技能和代理。该命令行工具需要 Node.js 22.20 或更高版本。
 
 ```sh
 npx skills add jlfsdtc/Kylin-MCP

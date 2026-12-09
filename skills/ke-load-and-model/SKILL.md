@@ -1,9 +1,9 @@
 ---
-name: ke-build-model
+name: ke-load-and-model
 description: 在 Kyligence Enterprise（KE）中加载数仓表，从单表或 SQL 建模，按时间范围构建新分段，或刷新已有分段并跟踪作业。适用于“加载表”“建星型模型”“构建 1992 年数据”“刷新这个模型”或复核写请求。使用 load_tables、quick_create_model、create_model_from_sql、build_model_segment、quick_refresh_model。
 ---
 
-# 创建和刷新 KE 模型
+# 加载 KE 表、创建模型和构建或刷新分段
 
 建模和刷新会写入 KE。提交前根据用户请求确定项目、输入表和目标模型 Alias。快速单表建模和分段刷新还会启动构建作业。宿主中没有这些工具时，请用户按 https://github.com/jlfsdtc/Kylin-MCP 的 README 连接 KE MCP 服务。
 
