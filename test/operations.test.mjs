@@ -979,3 +979,234 @@ test("首次构建最后一次回读已经出现分段时停止，KE 不会收�
   error(await call("quick_create_model", input), "MODEL_CONFLICT");
   assert.equal(f.calls("POST", "/api/models/" + uuid + "/segments").length, 0);
 });
+
+const recommend = "recommend_indexes_from_sql", backfill = "build_recommended_indexes";
+const indexPath = "/api/models/" + uuid + "/model_segments/indexes";
+const indexInput = { ...model, sqls: [
+  "SELECT ORDER_DATE, COUNT(*) FROM DW.ORDERS GROUP BY ORDER_DATE",
+  "SELECT ORDER_DATE, COUNT(*) FROM DW.ORDERS WHERE REGION='PRIVATE_SQL_LITERAL' GROUP BY ORDER_DATE",
+] };
+const twoSegments = [makeSegment("S1", "0", "10"), makeSegment("S2", "10", last)];
+async function buildInput(call) {
+  const { recommendationId } = data(await call(recommend, indexInput));
+  return { ...indexInput, recommendationId, requestId: randomUUID() };
+}
+
+test("SQL 索引预览只读，复用目标批模型，忽略旧布局及丢弃项，提交前验证推荐标识和分段", async t => {
+  const f = setup(t, { refresh: true }), call = await f.client();
+  const preview = data(await call(recommend, indexInput));
+  assert.equal(preview.modelId, uuid);
+  assert.deepEqual(preview.newDimensions, ["ORDERS.ORDER_DATE"]);
+  assert.deepEqual(preview.newMeasures, []);
+  assert.deepEqual(preview.newComputedColumns, []);
+  assert.match(preview.recommendationId, /^[0-9a-f]{64}$/);
+  assert.deepEqual(preview.indexes, [{
+    type: "AGGREGATE", columns: [{ kind: "column", name: "ORDERS.ORDER_DATE" }, { kind: "measure", name: "COUNT" }],
+    shardBy: [], sortBy: [], storageType: 20,
+  }]);
+  assert.deepEqual(f.calls("POST", "/api/models/suggest_model")[0].body,
+    { project: "sales", sqls: indexInput.sqls, reuse_existed_model: true });
+  assert.equal(f.calls("GET", "/api/jobs").length, 0);
+  const input = { ...indexInput, recommendationId: preview.recommendationId, requestId: randomUUID() };
+  error(await call(backfill, input), "NO_BUILDABLE_SEGMENTS");
+  f.set(s => { s.segments = twoSegments; });
+  error(await call(backfill, { ...input, requestId: randomUUID(), segmentIds: ["S1", "S1"] }), "INVALID_ARGUMENT");
+  error(await call(backfill, { ...input, requestId: randomUUID(), segmentIds: ["absent"] }), "INVALID_ARGUMENT");
+  error(await call(backfill, { ...input, requestId: randomUUID(), sqls: [...input.sqls].reverse() }), "MODEL_CONFLICT");
+  f.set(s => { s.candidateOverride = { index_plan: { uuid, indexes: [{ layouts: [{ id: 10001, col_order: [0, 100000] }] }] } }; });
+  error(await call(backfill, input), "MODEL_CONFLICT");
+  f.set(s => { s.segments[0].status_to_display = "LOADING"; });
+  error(await call(backfill, input), "MODEL_CONFLICT");
+  f.set(s => Object.assign(s, { candidateOverride: {}, segments: twoSegments, rebindAt: 2, aliasReads: 0 }));
+  error(await call(backfill, input), "MODEL_CONFLICT");
+  for (const path of ["/api/models/model_recommendation", "/api/query", indexPath])
+    assert.equal(f.calls("POST", path).length, 0);
+  assert.doesNotMatch(JSON.stringify(preview) + await f.log(), /PRIVATE_SQL_LITERAL|SELECT ORDER_DATE/);
+});
+
+test("索引建议拒绝新建、错模型、关联变更、无新增、覆盖不全和错误布局", async t => {
+  const f = setup(t, { refresh: true }), call = await f.client();
+  for (const [overrides, code] of [
+    [{ flags: ["denied"] }, "PERMISSION_DENIED"],
+    [{ flags: ["expert"] }, "UNSUPPORTED_SEMANTIC"],
+    [{ flags: ["stream"] }, "UNSUPPORTED_SEMANTIC"],
+    [{ flags: ["fusion"] }, "UNSUPPORTED_SEMANTIC"],
+    [{ flags: ["subpartition"] }, "UNSUPPORTED_SEMANTIC"],
+    [{ flags: ["hidden"] }, "NOT_FOUND_OR_FORBIDDEN"],
+    [{ suggestionOverride: { new_models: [{}] } }, "UNSUPPORTED_SEMANTIC"],
+    [{ suggestionOverride: { reused_models: [{}, {}] } }, "UNSUPPORTED_SEMANTIC"],
+    [{ suggestionOverride: { reused_models: [] } }, "NO_NEW_INDEX"],
+    [{ candidateOverride: { rec_items: [] } }, "NO_NEW_INDEX"],
+    [{ candidateOverride: { uuid: randomUUID() } }, "MODEL_CONFLICT"],
+    [{ candidateOverride: { alias: "PRIVATE_ALIAS" } }, "MODEL_CONFLICT"],
+    [{ candidateOverride: { project: "PRIVATE_PROJECT" } }, "INCOMPATIBLE_RESPONSE"],
+    [{ candidateOverride: { join_tables: sqlModelMetadata.join_tables } }, "UNSUPPORTED_SEMANTIC"],
+    [{ candidateOverride: { rec_items: [{ index_id: 10001, sqls: [indexInput.sqls[0]] }] } }, "INCOMPATIBLE_RESPONSE"],
+    [{ candidateOverride: { rec_items: [{ index_id: 123, sqls: indexInput.sqls }] } }, "INCOMPATIBLE_RESPONSE"],
+    [{ candidateOverride: { rec_items: [{ index_id: 1, sqls: indexInput.sqls }] } }, "MODEL_CONFLICT"],
+    [{ candidateOverride: { index_plan: { uuid: randomUUID(), indexes: [] } } }, "INCOMPATIBLE_RESPONSE"],
+  ]) {
+    f.set(s => Object.assign(s, { flags: [], candidateOverride: {}, suggestionOverride: {} }, overrides));
+    error(await call(recommend, indexInput), code);
+  }
+  assert.equal(f.calls("POST", "/api/models/model_recommendation").length, 0);
+});
+
+test("推荐索引按保存后的实际布局 ID 原段补数，丢失两步回执后跨进程复核且按段核对就绪", async t => {
+  const f = setup(t, { refresh: true, segments: twoSegments, flags: ["save-lost", "drop-after"] });
+  const a = await f.client(), b = await f.client(), input = await buildInput(a);
+  const results = await Promise.all([a(backfill, input), b(backfill, input)]);
+  assert.ok(results.some(r => !r.isError), JSON.stringify(results));
+  for (const r of results.filter(r => r.isError)) error(r, "SUBMISSION_UNKNOWN");
+  const call = await f.client();
+  const first = data(await call(backfill, input));
+  assert.equal(first.phase, "SUBMITTED");
+  assert.equal(first.readiness, "PENDING");
+  assert.deepEqual(first.targetSegmentIds, ["S1", "S2"]);
+  assert.deepEqual(first.indexIds, ["20001"]);
+  assert.deepEqual(first.jobIds, ["index-job-0", "index-job-1"]);
+  assert.deepEqual(first.jobs.map(j => j.targetSegments), [["S1"], ["S2"]]);
+  const [save] = f.calls("POST", "/api/models/model_recommendation");
+  assert.deepEqual(save.body.new_models, []);
+  assert.equal(save.body.with_segment, false);
+  assert.equal(save.body.with_model_online, false);
+  const [c] = save.body.reused_models;
+  assert.equal(c.alias, model.modelAlias);
+  assert.deepEqual(c.rec_items.map(r => r.index_id), [10001]);
+  assert.equal(c.rec_items[0].dimensions[0].dimension.column, "ORDERS.ORDER_DATE");
+  assert.deepEqual(f.calls("POST", indexPath)[0].body, {
+    project: "sales", segment_ids: ["S1", "S2"], index_ids: ["20001"], parallel_build_by_segment: true, tag: input.requestId,
+  });
+  f.set(s => {
+    s.jobs.forEach(j => j.job_status = "FINISHED");
+    s.segments.push(makeSegment("later", "-10", "0"));
+    s.ready = { S1: [20001] };
+  });
+  const partial = data(await call(backfill, input));
+  assert.equal(partial.phase, "SUCCEEDED");
+  assert.equal(partial.readiness, "UNKNOWN");
+  f.set(s => {
+    s.flags = ["no-jobs"];
+    s.segments[1] = makeSegment("replacement", "10", last);
+    s.ready.replacement = [20001];
+  });
+  const completed = data(await call(backfill, input));
+  assert.equal(completed.readiness, "READY");
+  assert.deepEqual(completed.targetSegmentIds, ["S1", "S2"]);
+  assert.deepEqual(completed.jobs[1].targetSegments, ["S2"]);
+  error(await call(backfill, { ...input, segmentIds: ["S1"] }), "REQUEST_CONFLICT");
+  error(await call(sqlModel, { ...indexInput, requestId: input.requestId }), "REQUEST_CONFLICT");
+  f.set(s => s.flags = ["rebound"]);
+  error(await call(backfill, input), "MODEL_CONFLICT");
+  f.set(s => s.flags = ["denied"]);
+  error(await call(backfill, input), "PERMISSION_DENIED");
+  assert.ok(f.calls("GET", "/api/projects").every(r => new URLSearchParams(r.query).get("permission") === "MANAGEMENT"));
+  assert.equal(f.calls("POST", "/api/models/model_recommendation").length, 1);
+  assert.equal(f.calls("POST", indexPath).length, 1);
+  for (const method of ["POST", "PUT"]) assert.equal(f.calls(method, "/api/models/" + uuid + "/segments").length, 0);
+  const ledger = new DatabaseSync(join(f.store, "operations.sqlite"), { readOnly: true });
+  try {
+    const records = [ledger.prepare("SELECT * FROM requests").all(), ledger.prepare("SELECT * FROM steps").all()];
+    assert.doesNotMatch(JSON.stringify(records) + await f.log(), /PRIVATE_SQL_LITERAL|SELECT ORDER_DATE/);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("索引保存回执不明时只读复核，只有模型和布局均吻合才提交限定的分段", async t => {
+  const f = setup(t, { refresh: true, segments: twoSegments, flags: ["save-invisible"] });
+  const call = await f.client(), input = { ...await buildInput(call), segmentIds: ["S2"] };
+  assert.equal(error(await call(backfill, input), "SUBMISSION_UNKNOWN").step, "save");
+  f.set(s => {
+    s.indexes = [{ id: 40001, project: "sales", model: uuid, storage_type: 20, status: "NO_BUILD",
+      col_order: [{ key: "ORDERS.ORDER_DATE", value: "column" }, { key: "COUNT", value: "measure" }],
+      shard_by_columns: [], sort_by_columns: [] }];
+  });
+  error(await call(backfill, input), "SUBMISSION_UNKNOWN");
+  const candidate = f.calls("POST", "/api/models/model_recommendation")[0].body.reused_models[0];
+  f.set(s => {
+    s.modelMetadata = { all_named_columns: candidate.all_named_columns };
+    s.indexes.push({ ...s.indexes[0], id: 50001 });
+  });
+  error(await call(backfill, input), "SUBMISSION_UNKNOWN");
+  assert.equal(f.calls("POST", indexPath).length, 0);
+  f.set(s => { s.indexes.pop(); s.indexes[0].status = "BUILDING"; });
+  error(await call(backfill, input), "MODEL_CONFLICT");
+  assert.equal(f.calls("POST", indexPath).length, 0);
+  f.set(s => s.indexes[0].status = "NO_BUILD");
+  assert.deepEqual(data(await call(backfill, input)).indexIds, ["40001"]);
+  assert.deepEqual(f.calls("POST", indexPath)[0].body.segment_ids, ["S2"]);
+  assert.equal(f.calls("POST", "/api/models/model_recommendation").length, 1);
+  assert.equal(f.calls("POST", "/api/models/suggest_model").length, 2);
+});
+
+test("索引补数排除同范围刷新及目标段不符的作业，保留已证实的部分 ID", async t => {
+  const f = setup(t, { refresh: true, segments: twoSegments, flags: ["partial-receipt", "no-jobs"] });
+  const call = await f.client(), input = await buildInput(call);
+  assert.deepEqual(error(await call(backfill, input), "SUBMISSION_UNKNOWN").jobIds, ["index-job-0"]);
+  f.set(s => {
+    s.flags = [];
+    s.jobs[1].job_name = "INDEX_REFRESH";
+  });
+  assert.deepEqual(error(await call(backfill, input), "SUBMISSION_UNKNOWN").jobIds, ["index-job-0"]);
+  f.set(s => {
+    s.jobs[1].job_name = "INDEX_BUILD";
+    s.jobs[1].target_segments = ["other"];
+  });
+  error(await call(backfill, input), "SUBMISSION_UNKNOWN");
+  f.set(s => s.jobs[1].target_segments = ["S2"]);
+  assert.deepEqual(data(await call(backfill, input)).jobIds, ["index-job-0", "index-job-1"]);
+  assert.equal(f.calls("POST", indexPath).length, 1);
+});
+
+test("KE 明确拒绝部分补数时保留失败段和已提交作业，重放不重复构建", async t => {
+  const f = setup(t, { refresh: true, segments: twoSegments, failedSegments: ["S1"] });
+  const call = await f.client(), input = await buildInput(call);
+  for (let i = 0; i < 2; i++) {
+    const e = error(await call(backfill, input), "UPSTREAM_ERROR");
+    assert.deepEqual(e.failedSegmentIds, ["S1"]);
+    assert.deepEqual(e.jobIds, ["index-job-0"]);
+  }
+  assert.equal(f.calls("POST", indexPath).length, 1);
+});
+
+test("多条 SQL 同时推荐表索引和聚合索引，分页回读时按列序、分片和排序识别实际 ID", async t => {
+  const sqls = ["SELECT ORDER_DATE FROM DW.ORDERS", "SELECT ORDER_DATE, SUM(AMOUNT) FROM DW.ORDERS GROUP BY ORDER_DATE"];
+  const measure = { id: 100001, name: "SUM_AMOUNT", function: {
+    expression: "SUM", parameters: [{ type: "column", value: "ORDERS.AMOUNT" }],
+  } };
+  const column = { key: "ORDERS.ORDER_DATE", value: "column" };
+  const tableIndex = { id: 20000030001, project: "sales", model: uuid, storage_type: 20, status: "NO_BUILD",
+    col_order: [column], shard_by_columns: [], sort_by_columns: ["ORDERS.ORDER_DATE"] };
+  const agg = { ...tableIndex, id: 50001, col_order: [column, { key: "SUM_AMOUNT", value: "measure" }],
+    shard_by_columns: ["ORDERS.ORDER_DATE"], sort_by_columns: [] };
+  const f = setup(t, { refresh: true, segments: twoSegments, candidateOverride: {
+    rec_items: [{ sqls: [sqls[0]], index_id: 20000010001 },
+      { sqls: [sqls[1]], index_id: 10001, measures: [{ measure, new: true }] }],
+    index_plan: { uuid, indexes: [
+      { layouts: [{ id: 10001, col_order: [2, 100001], shard_by_columns: [2] }] },
+      { layouts: [{ id: 20000010001, col_order: [2], sort_by_columns: [2] }] },
+    ] },
+    all_measures: [{ id: 100000, name: "COUNT", function: {
+      expression: "COUNT", parameters: [{ type: "constant", value: "1" }],
+    } }, measure],
+  }, savedIndexes: [
+    ...Array.from({ length: 100 }, (_, i) => ({ ...agg, id: 100 + i, shard_by_columns: [] })),
+    agg, { ...tableIndex, id: 20000020001, sort_by_columns: [] }, tableIndex,
+  ] });
+  const call = await f.client(), preview = data(await call(recommend, { ...model, sqls }));
+  assert.deepEqual(preview.newMeasures, ["SUM_AMOUNT"]);
+  assert.deepEqual(preview.indexes.map(i => i.type), ["TABLE", "AGGREGATE"]);
+  const input = { ...model, sqls, recommendationId: preview.recommendationId, requestId: randomUUID() };
+  const result = data(await call(backfill, input));
+  assert.deepEqual(result.indexIds, ["20000030001", "50001"]);
+  assert.deepEqual(f.calls("POST", indexPath)[0].body.index_ids, result.indexIds);
+  assert.ok(f.calls("GET", "/api/index_plans/index").some(c => c.query.includes("page_offset=1")));
+  f.set(s => {
+    s.jobs.forEach(j => j.job_status = "FINISHED");
+    s.ready = { S1: [50001, 20000030001], S2: [20000030001] };
+  });
+  assert.equal(data(await call(backfill, input)).readiness, "UNKNOWN");
+  f.set(s => s.ready.S2.push(50001));
+  assert.equal(data(await call(backfill, input)).readiness, "READY");
+});

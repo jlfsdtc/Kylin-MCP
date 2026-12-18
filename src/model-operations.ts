@@ -3,8 +3,10 @@ import { z } from "zod";
 import { connection, keGet, keWrite } from "./ke-client.js";
 import { kePage, kePages } from "./catalog-pages.js";
 import { createInput, ensureCreated, sqlCreateInput } from "./create-model.js";
+import { backfillInput, checkSegmentIndexes, ensureIndexes, previewIndexes, recommendInput, recommendOutput,
+  submitIndexes, type Backfill } from "./index-recommendations.js";
 import { loadTables, loadTablesInput, loadTablesOutput } from "./load-tables.js";
-import { buildPartition, buildRange, buildSegmentInput, checkBatchModel, checkBuildPartition, checkBuildRange, ensureBuildPartition, type SegmentBuild } from "./build-segment.js";
+import { buildPartition, buildRange, buildSegmentInput, checkBatchModel, checkBuildPartition, checkBuildRange, ensureBuildPartition, selectTargets, type SegmentBuild } from "./build-segment.js";
 import { checkIdentity, findModel, modelItem, readSegments, resolveModel } from "./model-reader.js";
 import { DefinitiveWriteError, digest, OperationStore, unknownSubmission } from "./operation-store.js";
 import { keModelId, model, nonblank, readResult, ToolError } from "./tools.js";
@@ -16,8 +18,9 @@ const refreshInput = z.strictObject({
 });
 type Create = z.output<typeof createInput>;
 type Refresh = z.output<typeof refreshInput>;
-type JobInput = Create | Refresh | SegmentBuild;
+type JobInput = Create | Refresh | SegmentBuild | Backfill;
 type WriteInput = JobInput | z.output<typeof sqlCreateInput> | z.output<typeof loadTablesInput>;
+type OperationInput = WriteInput | z.output<typeof recommendInput>;
 type Match = Awaited<ReturnType<typeof resolveModel>>;
 type Segments = Awaited<ReturnType<typeof readSegments>>["segments"];
 const phases = z.enum(["SUBMITTED", "SUCCEEDED", "PARTIAL_FAILURE", "FAILED"]);
@@ -38,6 +41,8 @@ const frozen = z.object({
   alias: nonblank,
   tableIdentity: nonblank.optional(),
   partition: buildPartition.optional(),
+  indexIds: z.array(nonblank).min(1).optional(),
+  signatures: z.array(nonblank).min(1).optional(),
   targets: z.array(target).min(1),
 });
 type Plan = z.output<typeof frozen>;
@@ -60,7 +65,7 @@ const jobData = z.object({
   data_range_end: millis,
 });
 
-async function authorize(input: WriteInput, signal: AbortSignal) {
+async function authorize(input: OperationInput, signal: AbortSignal) {
   const { url } = connection();
   let since = Date.now();
   const me = z.object({ username: nonblank }).parse(
@@ -82,31 +87,9 @@ async function authorize(input: WriteInput, signal: AbortSignal) {
   if (rows.length !== 1 || rows[0].name.toUpperCase() !== input.project.toUpperCase())
     throw new ToolError("PERMISSION_DENIED", "当前用户没有该项目所需的操作权限。");
   // 仅提交或重放作业需要读取项目作业。
-  if (!("sqls" in input) && !("tables" in input))
+  if ("recommendationId" in input || (!("sqls" in input) && !("tables" in input)))
     await kePage("/api/jobs", { project: rows[0].name, time_filter: "0" }, "v4", 0, 1, signal);
   return { instance: url.href.replace(/\/$/, ""), project: rows[0].name, principal: me.username, since };
-}
-
-function selection(input: Refresh, match: Match, segments: Segments, since: number): Plan {
-  const selected = input.segmentIds
-    ? input.segmentIds.map((id) => {
-        const row = segments.find((s) => s.id === id);
-        if (!row) throw new ToolError("INVALID_ARGUMENT", "指定分段不属于该模型或已被替换。");
-        return row;
-      })
-    : segments;
-  if (!selected.length) throw new ToolError("NO_REFRESHABLE_SEGMENTS", "模型没有可刷新的既有分段。");
-  const targets = selected.map((s) => {
-    if (!s.range || BigInt(s.range.start) >= BigInt(s.range.end))
-      throw new ToolError("INCOMPATIBLE_RESPONSE", "无法确认分段范围。");
-    if (!["READY", "WARNING"].includes(s.status) || !["ONLINE", "WARNING"].includes(s.statusToDisplay ?? "")) {
-      throw new ToolError("MODEL_CONFLICT", "选中的分段存在构建、刷新、合并或不可刷新状态。");
-    }
-    return { oldId: s.id, ...s.range };
-  });
-  if (new Set(targets.map((t) => t.start + ":" + t.end)).size !== targets.length)
-    throw new ToolError("MODEL_CONFLICT", "目标分段范围不唯一。");
-  return { since, uuid: match.uuid, alias: match.alias, targets };
 }
 
 // ModelBuildService 在创建任何刷新段或作业前检查这些条件。
@@ -144,13 +127,19 @@ async function prepare(
     if (!first) throw new ToolError("NOT_FOUND_OR_FORBIDDEN", "模型不存在或当前用户不可见。");
     const partition = await ensureBuildPartition(input, first, store, signal);
     plan = { since, uuid: first.uuid, alias: first.alias, partition, targets: [{ oldId: null, start: input.start, end: input.end }] };
+  } else if ("recommendationId" in input) {
+    if (!first) throw new ToolError("NOT_FOUND_OR_FORBIDDEN", "模型不存在或当前用户不可见。");
+    const indexes = await ensureIndexes(input, first, store, signal);
+    await store.send("segments", { since, uuid: first.uuid, alias: first.alias, ...indexes }, () =>
+      submitIndexes(input, first.uuid, indexes.targets.map(t => t.oldId), indexes.indexIds, store, signal));
+    return;
   } else {
     const match = await resolveModel(input, signal);
     if (!first) throw new ToolError("NOT_FOUND_OR_FORBIDDEN", "模型不存在或当前用户不可见。");
     checkIdentity(first.uuid, match.uuid);
     checkBatchModel(match);
     const { segments } = await readSegments(match, signal);
-    plan = selection(input, match, segments, since);
+    plan = { since, uuid: match.uuid, alias: match.alias, targets: selectTargets(input.segmentIds, segments) };
   }
   const confirmed = await resolveModel(input, signal);
   checkIdentity(plan.uuid, confirmed.uuid);
@@ -225,11 +214,13 @@ async function reconcile(
   signal: AbortSignal
 ) {
   const found = new Map<string, z.output<typeof job>[]>();
-  const expected = new Set(plan.targets.map((t) => t.start + ":" + t.end));
+  const expected = new Map(plan.targets.map((t) => [t.start + ":" + t.end, t.oldId]));
   const oldIds = new Set(plan.targets.map((t) => t.oldId));
+  const backfill = "recommendationId" in input;
   const verifiedIds = new Set<string>();
   const knownIds = known && new Set(known);
   const build = "tableRef" in input || "start" in input;
+  const jobType = build ? "INC_BUILD" : backfill ? "INDEX_BUILD" : "INDEX_REFRESH";
   const params = { project: input.project, time_filter: "4" };
 
   function evidence() {
@@ -259,7 +250,7 @@ async function reconcile(
         )
           continue;
         const unexpectedRefresh = build && scope.job_name === "INDEX_REFRESH";
-        if (!unexpectedRefresh && scope.job_name !== (build ? "INC_BUILD" : "INDEX_REFRESH")) continue;
+        if (!unexpectedRefresh && scope.job_name !== jobType) continue;
         const j = jobData.safeParse(raw);
         if (!j.success || (!knownIds && (j.data.create_time ?? -1) < plan.since)) continue;
         const { id, job_status, target_segments, data_range_start, data_range_end } = j.data;
@@ -271,7 +262,8 @@ async function reconcile(
             actualRange: { start: data_range_start, end: data_range_end },
           });
         }
-        if (!expected.has(range) || oldIds.has(target_segments[0])) continue;
+        if (!expected.has(range)) continue;
+        if (backfill ? expected.get(range) !== target_segments[0] : oldIds.has(target_segments[0])) continue;
         if (unexpectedRefresh) throw buildBecameRefresh(input.requestId, [id]);
         const bucket = found.get(range) ?? [];
         if (!bucket.some((previous) => previous.jobId === id)) {
@@ -311,7 +303,18 @@ function phaseOf(jobs: z.output<typeof job>[]): z.output<typeof phases> {
   return !failed ? "SUCCEEDED" : success ? "PARTIAL_FAILURE" : "FAILED";
 }
 
-function readiness(match: Match, plan: Plan, segments: Segments, phase: z.output<typeof phases>) {
+async function readiness(match: Match, plan: Plan, segments: Segments, phase: z.output<typeof phases>, signal: AbortSignal) {
+  if (plan.indexIds) {
+    if (phase === "SUBMITTED") return "PENDING";
+    if (match.status !== "ONLINE") return match.status === "OFFLINE" ? "OFFLINE" : "UNKNOWN";
+    for (const t of plan.targets) {
+      const current = segments.filter(s => s.range?.start === t.start && s.range.end === t.end &&
+        s.status === "READY" && ["ONLINE", "REFRESHING", "LOCKED"].includes(s.statusToDisplay ?? ""));
+      if (current.length !== 1 || !await checkSegmentIndexes(match, current[0].id, plan.indexIds, plan.signatures!, "ONLINE", signal))
+        return "UNKNOWN";
+    }
+    return "READY";
+  }
   if ((plan.tableIdentity || plan.partition) && phase === "SUBMITTED") return "PENDING";
   if (
     match.status === "ONLINE" &&
@@ -332,28 +335,33 @@ function readiness(match: Match, plan: Plan, segments: Segments, phase: z.output
   return match.status === "OFFLINE" ? "OFFLINE" : "UNKNOWN";
 }
 
-async function run(original: WriteInput, signal: AbortSignal) {
+async function run(original: OperationInput, signal: AbortSignal) {
   const auth = await authorize(original, signal);
+  if (!("requestId" in original)) return previewIndexes({ ...original, project: auth.project }, signal);
   const input = { ...original, project: auth.project, requestId: original.requestId.toLowerCase() };
   const key = digest([auth.instance, auth.principal, auth.project, input.requestId]);
   if ("tables" in input) return loadTables(input, key, signal);
   const alias = input.modelAlias.toUpperCase();
+  const createFromSql = "sqls" in input && !("recommendationId" in input);
   let params: unknown[];
   if ("tableRef" in input) {
     const { sourceId, database, table } = input.tableRef;
     params = ["create", alias, sourceId, database.toUpperCase(), table.toUpperCase(),
       input.dimensionColumns?.map(d => d.toUpperCase()) ?? null];
-  } else if ("sqls" in input) {
+  } else if (createFromSql) {
     params = ["create-sql", alias, input.sqls];
   } else if ("start" in input) {
     params = ["build-segment", alias, input.start, input.end, input.partition?.column.toUpperCase() ?? null, input.partition?.format ?? null];
   } else {
     if (input.segmentIds && new Set(input.segmentIds).size !== input.segmentIds.length)
       throw new ToolError("INVALID_ARGUMENT", "分段 ID 重复。");
-    params = ["refresh", alias, input.segmentIds?.slice().sort() ?? null];
+    const ids = input.segmentIds?.slice().sort() ?? null;
+    params = "recommendationId" in input
+      ? ["build-recommended-indexes", alias, input.sqls, input.recommendationId, ids]
+      : ["refresh", alias, ids];
   }
   // 在检查本地摘要前先确认当前调用者对目标模型的可见性。
-  const creating = "tableRef" in input || "sqls" in input;
+  const creating = "tableRef" in input || createFromSql;
   const first = creating ? await findModel(input, signal) : await resolveModel(input, signal);
   const store = await OperationStore.open(
     key,
@@ -361,7 +369,7 @@ async function run(original: WriteInput, signal: AbortSignal) {
     creating ? undefined : first?.uuid
   );
   try {
-    if ("sqls" in input) {
+    if (createFromSql) {
       const { match, tableIdentity } = await ensureCreated(input, store, signal);
       return {
         requestId: input.requestId, modelAlias: match.alias, modelId: match.uuid,
@@ -444,13 +452,14 @@ async function run(original: WriteInput, signal: AbortSignal) {
       modelId: match.uuid,
       phase: current.phase,
       jobIds: current.jobIds,
-      readiness: readiness(match, plan, segments, current.phase),
+      readiness: await readiness(match, plan, segments, current.phase, signal),
     };
     if ("start" in input)
       return { ...result, range: { start: input.start, end: input.end }, partition: plan.partition!, jobs: current.jobs };
     return "tableRef" in input
       ? { ...result, tableIdentity: plan.tableIdentity! }
-      : { ...result, targetSegmentIds: plan.targets.map((t) => t.oldId!), jobs: current.jobs };
+      : { ...result, targetSegmentIds: plan.targets.map((t) => t.oldId!), jobs: current.jobs,
+          ...(plan.indexIds && { indexIds: plan.indexIds }) };
   } finally {
     store.close();
   }
@@ -479,6 +488,24 @@ export function registerModelOperations(server: McpServer) {
       outputSchema: z.object({
         requestId: z.uuid(), modelAlias: nonblank, modelId: keModelId, factTable: nonblank, status: modelItem.shape.status,
       }),
+      annotations: { readOnlyHint: false },
+    },
+    (input, { signal }) => readResult(() => run(input, signal))
+  );
+  server.registerTool(
+    "recommend_indexes_from_sql",
+    {
+      description: "为已有普通批模型预览 SQL 推荐的新索引。只读，返回布局定义和 recommendationId，确认后用 build_recommended_indexes 保存并补数。",
+      inputSchema: recommendInput, outputSchema: recommendOutput, annotations: { readOnlyHint: true },
+    },
+    (input, { signal }) => readResult(() => run(input, signal))
+  );
+  server.registerTool(
+    "build_recommended_indexes",
+    {
+      description: "用原 SQL 和 recommendationId 核对并保存推荐，可能新增维度、度量或计算列。只为新索引补数，省略 segmentIds 选择全部已有分段。用原 requestId 复核。",
+      inputSchema: backfillInput,
+      outputSchema: z.object({ ...operation, indexIds: idList, targetSegmentIds: idList, jobs: z.array(job) }),
       annotations: { readOnlyHint: false },
     },
     (input, { signal }) => readResult(() => run(input, signal))

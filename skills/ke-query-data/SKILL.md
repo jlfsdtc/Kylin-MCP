@@ -1,9 +1,11 @@
 ---
 name: ke-query-data
-description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模型指标。适用于“查询表的前 100 行”“运行只读 SQL”“按地区看销售额”或查看模型度量与维度。使用 query_sql、get_measure_details、get_dimension_details、execute_query。
+description: 查询 Kyligence Enterprise（KE）源表明细、样本行、模型度量与维度，按字段 ID 查询指标。也用于排查模型查询无匹配索引，或在索引补数后验证指标结果和命中模型。
 ---
 
 # 查询 KE 源表和指标
+
+用户给出 SQL 时先看用途。查询源表数据用 `query_sql`。为已有模型推荐索引时，把原始查询放入 `sqls` 数组，转到 `ke-load-and-model` 的 `recommend_indexes_from_sql`，保留 SQL 原文和顺序，无需先执行或添加采样 LIMIT。
 
 ## 读取源表明细
 
@@ -91,13 +93,21 @@ description: 查询 Kyligence Enterprise（KE）源表明细、样本行和模�
 - **来源。** 在回答中保留 `queryId`。`engineType=CONSTANTS` 且 `matchedModelId=null` 是有效的常量结果，照常使用返回的行。
 - **派生指标。** 占比、同比、均值等需要用返回的行自行计算，并说明算法。
 
+## 无匹配索引与补数后的验证
+
+1. `execute_query` 返回 `NO_MATCHING_INDEX` 时，保留原维度、度量和过滤条件。用 `get_model_details` 检查模型状态和分段覆盖，再核对字段是否可查询。仅凭该错误无法断定需要新索引。用户只要求查数时，报告已核实的原因或缺少的证据，不提交写操作。
+2. 用户要求推荐索引时，使用能表达原查询口径的 SQL 和目标 Alias 预览建议。仅在用户要求补数时，按 `ke-load-and-model` 的 `build_recommended_indexes` 流程保存并构建。
+3. 用户要求验证补数效果时，核对补数请求的 `readiness=READY` 和目标范围。重新读取 `get_dimension_details` 与 `get_measure_details`，按字段定义选择可查询的 ID。能用 `execute_query` 表达原口径时，保留原筛选和分组复查，报告 `queryId` 和 `matchedModelId`。无法表达时明确说明验证范围。
+
+`engineType=NATIVE` 且 `matchedModelId` 与补数返回的 `modelId` 一致，可确认查询命中了目标模型。当前结果未返回实际命中的布局 ID，无法据此确认使用了某个新索引。`CONSTANTS` 和 `query_sql` 的下推结果都不能证明模型命中。
+
 ## 错误处理
 
 | `code` | 含义与处理 |
 | --- | --- |
 | `INVALID_ARGUMENT` | 源表查询检查是否为单条受支持的 SELECT 及内置函数。模型查询检查字段 ID、重复选择、过滤值和维度类型。 |
 | `UNSUPPORTED_SEMANTIC` | 字段不可查询（`message` 给出原因），或该维度类型不支持这种过滤。换字段或向用户说明限制。 |
-| `NO_MATCHING_INDEX` | 模型的索引无法回答这组字段。查询只走模型索引，不下推到数仓。常见原因是维度组合未被索引覆盖、模型不在线，或日期条件落在未构建的分段之外。减少维度后重试，或用 `get_model_details` 查看模型状态和分段范围。 |
+| `NO_MATCHING_INDEX` | 按上节核对模型、分段和查询口径。不要自行删减维度后把结果当作原查询的答案。 |
 | `MODEL_MISMATCH` | KE 用下推或其他模型作答，行数据已丢弃。如实报告，不提供数值。常见于目标模型离线或首次构建未完成，而同一事实表的其他模型能作答，可用 `get_model_details` 核对状态。 |
 | `UPSTREAM_ERROR` | KE 拒绝、超时或只返回部分结果。模型没有就绪分段时也可能得到这类错误。转述应答中已有的 `queryId` 和 `upstreamCode`，没有就不提。 |
 | `INCOMPATIBLE_RESPONSE` | KE 应答缺少必要字段、行宽与列数不符或来源无法核实。例如源表 SQL 返回了模型索引命中，报告错误并保留可用的 `queryId`。 |

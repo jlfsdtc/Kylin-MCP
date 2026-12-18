@@ -1,6 +1,6 @@
 # KE MCP
 
-KE MCP 通过 stdio 连接 MCP 宿主，并以当前用户的身份通过 HTTP 或 HTTPS 访问 Kyligence Enterprise（KE）。14 个工具中，7 个用于浏览目录与模型字段，2 个用于查询源表或模型指标，5 个用于加载表、创建模型及构建或刷新分段。
+KE MCP 通过 stdio 连接 MCP 宿主，并以当前用户的身份通过 HTTP 或 HTTPS 访问 Kyligence Enterprise（KE）。16 个工具中，7 个用于浏览目录与模型字段，2 个用于查询，1 个用于预览 SQL 索引建议，6 个用于加载表、建模、索引补数及分段维护。
 
 从[可用工具](#可用工具)查参数和示例，代理调用流程见[安装技能](#安装技能)，开发入口和测试命令见 [AGENTS.md](AGENTS.md)。
 
@@ -44,7 +44,7 @@ npm run build
 
 - [ke-browse-catalog](skills/ke-browse-catalog/SKILL.md) 浏览项目、表、模型、分段和近期作业。
 - [ke-query-data](skills/ke-query-data/SKILL.md) 用只读 SQL 查询源表，或按模型的维度和度量查询指标。
-- [ke-load-and-model](skills/ke-load-and-model/SKILL.md) 加载数仓表、创建模型、构建或刷新分段，并跟踪作业。
+- [ke-load-and-model](skills/ke-load-and-model/SKILL.md) 加载数仓表、创建模型、按 SQL 推荐索引并补数、构建或刷新分段，并跟踪作业。
 
 在已连接 KE MCP 的项目中运行以下命令，按提示选择技能和代理。该命令行工具需要 Node.js 22.20 或更高版本。
 
@@ -129,6 +129,19 @@ npx skills add jlfsdtc/Kylin-MCP
 
 时间分段取左闭右开的 `[start, end)`，用十进制毫秒字符串传入。边界应按 KE 服务器时区对齐分区格式的精度。新范围可以与已有分段相邻，重叠时返回 `MODEL_CONFLICT`。设置分区需要项目写权限，构建需要运维和作业读取权限。以原请求重放可查询进度。
 
+### 用 SQL 为已有模型推荐索引并补数
+
+半自动项目中的普通批模型支持以下两步。两个工具都要求项目管理权限，补数还要能读取项目作业。KE 按 SQL 选择复用模型，MCP 核对指定 Alias 和 UUID。只有同一模型的新索引建议覆盖全部输入 SQL，且事实表、关联、过滤条件和分区不变时，才能继续。
+
+| 工具 | 参数示例 | 行为 |
+| --- | --- | --- |
+| `recommend_indexes_from_sql` | `{"project":"sales","modelAlias":"SALES_ORDERS","sqls":["SELECT ORDER_DATE, SUM(AMOUNT) FROM DW.ORDERS GROUP BY ORDER_DATE"]}` | 只读预览。返回 `modelAlias`、`modelId`、`recommendationId`、`indexes` 和建议新增的 `newDimensions`、`newMeasures`、`newComputedColumns` |
+| `build_recommended_indexes` | `{"project":"sales","modelAlias":"SALES_ORDERS","sqls":["SELECT ORDER_DATE, SUM(AMOUNT) FROM DW.ORDERS GROUP BY ORDER_DATE"],"recommendationId":"45b071906936b974103526aab689677b62878b608167fffc33539ebe218d80dd","requestId":"a70a0dc0-e52c-4f16-a1ef-d9c58c43bb83"}` | 将示例中的 `recommendationId` 换成上一步返回值，并生成新的 `requestId`。核对后保存整组建议，再给已有分段补数。可选 `segmentIds` 取自模型详情，省略时选择全部已有分段 |
+
+预览中 `indexes[].type` 为 `AGGREGATE` 或 `TABLE`，`columns` 按布局顺序列出字段类型和名称。核对新增字段、分片列 `shardBy` 和排序列 `sortBy` 后，原样传入 SQL 文本和顺序。补数工具保存前重新生成建议，推荐标识不匹配时停止。保存会更新模型元数据，即使后续作业失败，已保存的定义也会保留。
+
+补数仅向 KE 提交回读确认的新索引 `indexIds`（十进制字符串），每个目标段提交一个 `INDEX_BUILD` 作业，保留原分段 ID。用原请求复核 `targetSegmentIds`、`jobIds`、`jobs`、`phase` 和 `readiness`。只有模型在线且同范围的当前分段及全部目标索引就绪才返回 `READY`。
+
 ### 写请求的重放与作业状态
 
 每个新操作生成一个 UUID 作为 `requestId`，替换示例中的值。查看进度或处理超时时，保持 KE 实例、用户身份和项目一致，在共用原登记库的宿主上以原 ID 和原参数再次调用。已发送但结果不明的步骤只做复核。多步骤操作确认前一步成功后，可以继续提交尚未发送的步骤，例如确认分区设置后提交建段。进程重启后仍可使用同一登记库复核。刷新请求绑定到该请求首次解析出的模型 UUID，即使省略 `segmentIds`，重放时也沿用首次冻结的范围。
@@ -136,6 +149,9 @@ npx skills add jlfsdtc/Kylin-MCP
 | 应答 | 含义与处理 |
 | --- | --- |
 | `SUBMISSION_UNKNOWN` | 提交结果仍缺少证据。响应中的 `jobIds` 可能为空，也可能仅覆盖部分段。MCP 原子合并已核实的 ID，KE 后续清理作业历史时仍保留这些凭据。用原请求复核已发送的步骤。 |
+| `NO_NEW_INDEX` / `NO_BUILDABLE_SEGMENTS` | KE 没有给出可用的新索引，或模型没有可补数的既有分段。均未保存建议。 |
+| `MODEL_CONFLICT`，推荐发生变化 | 保存前停止，重新预览并核对建议。已提交的请求仍用原参数复核。 |
+| `UPSTREAM_ERROR`，含 `failedSegmentIds` | KE 明确拒绝了这些分段的补数。核对返回的 `indexIds` 和已提交的 `jobIds`，重放会返回已登记的结果。 |
 | `MODEL_CONFLICT`，Alias 已改指其他 UUID | 刷新停止。核对项目与模型身份，原请求始终绑定原模型。 |
 | `MODEL_CONFLICT`，同时有 `actualJobType="INDEX_REFRESH"` | 空段检查与 KE 提交之间发生了并发建段，KE 实际创建了刷新作业。按返回的 `jobIds` 跟踪。MCP 从提交回执或只读复核确认后会保存这项冲突。 |
 | `UPSTREAM_ERROR`，含刷新前置校验码 | `KE-010022210` 表示目标段已不存在。对此类可确认的拒绝，MCP 保存失败及 `upstreamCode`，原请求重放会返回已登记的失败。其他含义未明的 5xx 仍需复核发送结果。 |

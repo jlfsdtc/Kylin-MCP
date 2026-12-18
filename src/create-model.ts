@@ -84,14 +84,14 @@ const savedPlan = z.union([
   z.object({ ...planIdentity, shapeDigest: nonblank }),
 ]);
 const sqlModel = rawModel.extend({
-  join_tables: z.array(joinTable),
+  join_tables: z.array(joinTable.extend({ kind: z.string().nullish(), join_relation_type: z.string().nullish() })),
   computed_columns: z.array(z.object({
     tableIdentity: nonblank, tableAlias: z.string().nullish(), columnName: nonblank, expression: nonblank, datatype: nonblank,
   })).nullish(),
 });
 
 // 只比较建模语义。KE 的建议和回读应答还带有不同的展示字段和运行状态。
-function sqlModelShape(raw: unknown) {
+export function sqlModelShape(raw: unknown) {
   const m = sqlModel.parse(raw);
   if (m.model_type !== "BATCH") throw new ToolError("UNSUPPORTED_SEMANTIC", "SQL 建模仅支持批模型。");
   const joins = m.join_tables.sort((a, b) => a.alias.localeCompare(b.alias)).map(({ table, alias, join }) => [
@@ -108,11 +108,15 @@ function sqlModelShape(raw: unknown) {
     });
   const computed = (m.computed_columns ?? []).sort((a, b) =>
     a.tableIdentity.localeCompare(b.tableIdentity) || a.columnName.localeCompare(b.columnName));
+  const source = [upper(m.fact_table), joins];
+  const scope = [m.filter_condition || null, m.partition_desc?.partition_date_column || null,
+    m.partition_desc?.partition_date_format || null, m.multi_partition_desc?.columns ?? []];
   return {
     tableIdentity: m.fact_table,
-    shapeDigest: digest([upper(m.fact_table), joins, dimensions, measures, computed, m.filter_condition || null,
-      m.partition_desc?.partition_date_column || null, m.partition_desc?.partition_date_format || null,
-      m.multi_partition_desc?.columns ?? []]),
+    sourceDigest: digest([...source, ...scope, m.join_tables.map(j => [
+      j.kind ?? "LOOKUP", j.join_relation_type ?? "MANY_TO_ONE", j.flattenable?.toLowerCase() === "normalized",
+    ])]),
+    shapeDigest: digest([...source, dimensions, measures, computed, ...scope]),
   };
 }
 
@@ -151,7 +155,7 @@ function verifyShape(raw: unknown, table: string, dims: string[]) {
   };
 }
 
-async function checkProjectMode(project: string, signal: AbortSignal) {
+export async function checkProjectMode(project: string, signal: AbortSignal) {
   const config = z
     .object({ semi_automatic_mode: z.boolean() })
     .parse(
@@ -221,36 +225,53 @@ async function tablePlan(input: Input, store: OperationStore, signal: AbortSigna
   return { candidate: c, uuid: c.uuid, tableIdentity: table.identity, dimensions: dims };
 }
 
-async function suggest(project: string, sqls: string[], signal: AbortSignal) {
+export async function suggest(project: string, sqls: string[], signal: AbortSignal, reuse?: { uuid: string; alias: string }) {
   const rec = z
     .object({ new_models: z.array(z.unknown()), reused_models: z.array(z.unknown()).optional() })
     .parse(
       await keWrite(
         "POST",
         "/api/models/suggest_model",
-        { project, sqls, reuse_existed_model: false },
+        { project, sqls, reuse_existed_model: !!reuse },
         "v4",
         signal
       )
     );
-  if (rec.new_models.length !== 1 || rec.reused_models?.length)
+  const reused = rec.reused_models ?? [];
+  if (reuse && (rec.new_models.length || reused.length > 1))
+    throw new ToolError("UNSUPPORTED_SEMANTIC", "索引推荐仅接受指定模型的唯一复用建议。");
+  if (reuse && !reused.length) throw new ToolError("NO_NEW_INDEX", "KE 未推荐新索引。");
+  if (!reuse && (rec.new_models.length !== 1 || reused.length))
     throw new ToolError("UNSUPPORTED_SEMANTIC", "这些 SQL 未生成唯一的新模型建议。");
-  const c = candidate.parse(rec.new_models[0]);
+  const c = candidate.parse(reuse ? reused[0] : rec.new_models[0]);
   if (c.project && upper(c.project) !== upper(project))
     throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 建议中的项目与请求不符。");
+  if (reuse) {
+    if (c.uuid !== reuse.uuid || upper(nonblank.parse(c.alias)) !== upper(reuse.alias))
+      throw new ToolError("MODEL_CONFLICT", "KE 推荐的模型与指定模型不符。");
+    c.rec_items = c.rec_items.filter(r => !r.discarded);
+    if (!c.rec_items.length) throw new ToolError("NO_NEW_INDEX", "KE 未推荐新索引。");
+  }
   if (c.index_plan.uuid !== c.uuid || !c.index_plan.indexes.some(index => index.layouts.length))
     throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 建议缺少对应模型的索引布局。");
   const covered = new Set(c.rec_items.filter(r => !r.discarded).flatMap(r => r.sqls));
   if (sqls.some(sql => !covered.has(sql)))
-    throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 的新模型建议未覆盖全部建模 SQL。");
+    throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 的建议未覆盖全部输入 SQL。");
   return c;
+}
+
+export async function saveRecommendation(project: string, models: { new_models: unknown[]; reused_models: unknown[] }, signal: AbortSignal) {
+  const result = await keWrite("POST", "/api/models/model_recommendation",
+    { project, ...models, with_segment: false, with_model_online: false }, "v4", signal);
+  if (result !== "") throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 保存建议返回了非预期应答。");
 }
 
 async function newPlan(input: Create, store: OperationStore, signal: AbortSignal) {
   await checkProjectMode(input.project, signal);
   if ("tableRef" in input) return tablePlan(input, store, signal);
   const c = await suggest(input.project, input.sqls, signal);
-  return { candidate: c, uuid: c.uuid, ...sqlModelShape(c) };
+  const { tableIdentity, shapeDigest } = sqlModelShape(c);
+  return { candidate: c, uuid: c.uuid, tableIdentity, shapeDigest };
 }
 
 async function saveCandidate(input: Create, store: OperationStore, signal: AbortSignal) {
@@ -268,20 +289,9 @@ async function saveCandidate(input: Create, store: OperationStore, signal: Abort
     if (rows.length) throw new ToolError("MODEL_CONFLICT", "KE 建议中的模型标识已被使用。");
   }
   await store.send("save", plan, async () => {
-    const result = await keWrite(
-      "POST",
-      "/api/models/model_recommendation",
-      {
-        project: input.project,
-        new_models: [{ ...candidate, alias: input.modelAlias, with_base_index: true }],
-        reused_models: [],
-        with_segment: false,
-        with_model_online: false,
-      },
-      "v4",
-      signal
-    );
-    if (result !== "") throw new ToolError("INCOMPATIBLE_RESPONSE", "KE 保存建议返回了非预期应答。");
+    await saveRecommendation(input.project, {
+      new_models: [{ ...candidate, alias: input.modelAlias, with_base_index: true }], reused_models: [],
+    }, signal);
     return plan.uuid;
   });
 }

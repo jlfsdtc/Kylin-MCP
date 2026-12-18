@@ -37,6 +37,7 @@ const m = (alias = "M", table = "DW.ORDERS", cols = ["REGION"]) => ({
   all_measures: [
     {
       id: 100000,
+      name: "COUNT",
       type: "NORMAL",
       function: { expression: "COUNT", parameters: [{ type: "constant", value: "1" }] },
     },
@@ -76,6 +77,11 @@ const segment = (id, start, stop) => ({
 });
 const flat =
   "SELECT 'East' AS ORDERS_REGION, 3 AS ORDERS_AMOUNT, '2025-01-01' AS ORDERS_ORDER_DATE, 1 AS ORDERS_N UNION ALL SELECT 'East', 7, '2025-01-02', 2 UNION ALL SELECT 'West', 5, '2025-01-03', 3";
+const index = (id, column) => ({
+  id, project: "sales", model: uuid, status: "NO_BUILD", storage_type: 20,
+  col_order: [{ key: column, value: "column" }, { key: "COUNT", value: "measure" }],
+  shard_by_columns: [], sort_by_columns: [],
+});
 function serve(s, path, q, body, method) {
   const flags = s.flags ?? [];
   if (path === "/api/user/authentication") return { username: "analyst" };
@@ -166,6 +172,23 @@ function serve(s, path, q, body, method) {
     return s.loadReceipt ?? { failed, loaded };
   }
   if (path.endsWith("/suggest_model")) {
+    if (body.reuse_existed_model) {
+      const row = { ...m(s.alias), ...s.modelMetadata };
+      row.all_named_columns[2].status = "DIMENSION";
+      return {
+        new_models: [],
+        reused_models: [{
+          ...row, sentinel: "preserve",
+          index_plan: { uuid, indexes: [{ layouts: [
+            { id: 1, col_order: [0, 100000] }, { id: 10001, col_order: [2, 100000] },
+          ] }] },
+          rec_items: [{ sqls: body.sqls, index_id: 10001, dimensions: [{ dimension: row.all_named_columns[2], new: true }] },
+            { sqls: body.sqls, index_id: 1, discarded: true }],
+          ...s.candidateOverride,
+        }],
+        ...s.suggestionOverride,
+      };
+    }
     if (flags.includes("no-candidate")) return { new_models: [], reused_models: [{}] };
     const row = { ...m("CANDIDATE", s.identity, s.dimensions), ...s.modelMetadata };
     return {
@@ -197,12 +220,54 @@ function serve(s, path, q, body, method) {
     };
   }
   if (path.endsWith("/model_recommendation")) {
+    if (body.reused_models.length) {
+      assert.deepEqual(body.new_models, []);
+      assert.equal(body.reused_models.length, 1);
+      const [candidate] = body.reused_models;
+      assert.equal(candidate.uuid, uuid);
+      assert.equal(candidate.sentinel, "preserve");
+      if (!flags.includes("save-invisible")) {
+        s.modelMetadata = { ...s.modelMetadata, all_named_columns: candidate.all_named_columns,
+          all_measures: candidate.all_measures, computed_columns: candidate.computed_columns };
+        s.indexes = s.savedIndexes ?? [index(20001, "ORDERS.ORDER_DATE"), index(30001, "ORDERS.N")];
+      }
+      return "";
+    }
     assert.equal(body.new_models[0].sentinel, "preserve");
     if (!flags.includes("save-invisible")) {
       s.saved = true;
       s.alias = body.new_models[0].alias;
     }
     return "";
+  }
+  if (path === "/api/index_plans/index") {
+    assert.equal(method, "GET");
+    assert.equal(q.get("model"), uuid);
+    assert.equal(q.get("project"), "sales");
+    const ids = q.get("ids")?.split(","), segmentId = q.get("segment_id");
+    const rows = [{ ...index(1, "ORDERS.REGION"), status: "ONLINE" }, ...(s.indexes ?? [])]
+      .filter(row => !ids || ids.includes(String(row.id)))
+      .map(row => segmentId && s.ready?.[segmentId]?.includes(row.id) ? { ...row, status: "ONLINE" } : row);
+    const size = Number(q.get("page_size")), offset = Number(q.get("page_offset")) * size;
+    return { total_size: rows.length, value: rows.slice(offset, offset + size) };
+  }
+  if (path.endsWith("/model_segments/indexes")) {
+    assert.equal(method, "POST");
+    assert.equal(path, "/api/models/" + uuid + "/model_segments/indexes");
+    assert.ok(body.parallel_build_by_segment && body.index_ids.length);
+    if (flags.includes("drop-before")) return null;
+    const failed = s.failedSegments ?? [];
+    s.jobs = body.segment_ids.filter(id => !failed.includes(id)).map((id, i) => {
+      const { segRange } = s.segments.find(seg => seg.id === id);
+      return {
+        id: "index-job-" + i, job_name: "INDEX_BUILD", job_status: "RUNNING", project: "sales", create_time: Date.now(),
+        target_model: uuid, target_segments: [id], data_range_start: segRange.date_range_start,
+        data_range_end: segRange.date_range_end, submitter: "analyst", tag: body.tag,
+      };
+    });
+    const acknowledged = flags.includes("partial-receipt") ? s.jobs.slice(0, 1) : s.jobs;
+    return { jobs: acknowledged.map(j => ({ job_id: j.id, job_name: j.job_name })),
+      failed_segments: failed.map(id => ({ id, error: { msg: "PRIVATE_PAYLOAD" } })) };
   }
   if (path === "/api/jobs") {
     if (flags.includes("no-jobs")) return page([]);
@@ -359,7 +424,7 @@ globalThis.fetch = async (url, opts) => {
     lost =
       (path === "/api/tables" && flags.includes("load-lost")) ||
       (path.endsWith("/partition") && s.flags.some(f => f === "partition-drop-before" || f === "partition-drop-after")) ||
-      (path.endsWith("/segments") &&
+      ((path.endsWith("/segments") || path.endsWith("/model_segments/indexes")) &&
         method !== "GET" &&
         (s.flags.includes("drop-before") || s.flags.includes("drop-after"))) ||
       (path.endsWith("/model_recommendation") && s.flags.some((f) => ["save-lost", "save-invisible"].includes(f)));

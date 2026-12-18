@@ -17,6 +17,32 @@ export const buildPartition = z.object({ column: nonblank, format: z.string().nu
 type Partition = z.output<typeof buildPartition>;
 type Match = Awaited<ReturnType<typeof resolveModel>>;
 
+type Segments = Awaited<ReturnType<typeof readSegments>>["segments"];
+
+export function selectTargets(segmentIds: string[] | undefined, segments: Segments, backfill = false) {
+  const selected = segmentIds
+    ? segmentIds.map((id) => {
+        const row = segments.find((s) => s.id === id);
+        if (!row) throw new ToolError("INVALID_ARGUMENT", "指定分段不属于该模型或已被替换。");
+        return row;
+      })
+    : segments;
+  if (!selected.length && backfill) throw new ToolError("NO_BUILDABLE_SEGMENTS", "模型没有可补数的既有分段。");
+  if (!selected.length) throw new ToolError("NO_REFRESHABLE_SEGMENTS", "模型没有可刷新的既有分段。");
+  const targets = selected.map((s) => {
+    if (!s.range || BigInt(s.range.start) >= BigInt(s.range.end))
+      throw new ToolError("INCOMPATIBLE_RESPONSE", "无法确认分段范围。");
+    if (!["READY", "WARNING"].includes(s.status) || !["ONLINE", "WARNING"].includes(s.statusToDisplay ?? "")) {
+      throw new ToolError("MODEL_CONFLICT", "选中的分段存在构建、刷新、合并或不可刷新状态。");
+    }
+    return { oldId: s.id, ...s.range };
+  });
+  if (new Set(targets.map(t => t.oldId)).size !== targets.length ||
+      new Set(targets.map(t => t.start + ":" + t.end)).size !== targets.length)
+    throw new ToolError("MODEL_CONFLICT", "目标分段 ID 或范围不唯一。");
+  return targets;
+}
+
 export function checkBatchModel(match: Match) {
   const metadata = z.object({
     fusion_id: z.string().nullish(), multi_partition_desc: z.object({ columns: z.array(z.string()).nullish() }).nullish(),
